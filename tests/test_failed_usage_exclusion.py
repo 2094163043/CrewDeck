@@ -78,28 +78,30 @@ def _seed_matrix(db):
 
 
 def _assert_matrix(db, thread, messages):
-    expected_tokens = 3 * 150 + 3 * 300
-    expected_cost = pytest.approx(2.1)
+    # error/failed 只要实际产生 Token 或费用就照实计入，仅 0 Token 且 0 费用的纯启动失败排除。
+    expected_tokens = 5 * 150 + 5 * 300
+    expected_cost = pytest.approx(0.1 + 0.2 + 0.3 + 99.0 + 88.0
+                                  + 0.4 + 0.5 + 0.6 + 77.0 + 66.0)
 
     analytics = db.query_usage_analytics(7)
-    assert analytics["totals"]["turns"] == 6
+    assert analytics["totals"]["turns"] == 10
     assert analytics["totals"]["total_tokens"] == expected_tokens
     assert analytics["totals"]["cost_usd"] == expected_cost
-    assert analytics["all_time_by_engine"][PROVIDER]["turns"] == 6
+    assert analytics["all_time_by_engine"][PROVIDER]["turns"] == 10
     assert analytics["all_time_by_engine"][PROVIDER]["tokens"] == expected_tokens
     assert sum(day["tokens"] for day in analytics["daily"]) == expected_tokens
     assert all(model["tokens"] == expected_tokens for model in analytics["by_model"])
 
     window = db.query_window_usage(PROVIDER, time.time() - 60, time.time() + 60)
-    assert (window["turns"], window["tokens"]) == (6, expected_tokens)
+    assert (window["turns"], window["tokens"]) == (10, expected_tokens)
     assert window["cost_usd"] == expected_cost
 
     accounts = db.query_account_model_usage(0)
     assert len(accounts) == 1
-    assert accounts[0]["calls"] == 6
+    assert accounts[0]["calls"] == 10
     assert accounts[0]["total_tokens"] == expected_tokens
     assert accounts[0]["cost_usd"] == expected_cost
-    assert accounts[0]["models"][0]["calls"] == 6
+    assert accounts[0]["models"][0]["calls"] == 10
 
     spends = db.query_provider_spends_batch([
         {"provider_id": PROVIDER},
@@ -114,19 +116,26 @@ def _assert_matrix(db, thread, messages):
 
     detail = db.get_thread(thread["id"])
     assert detail["message_count"] == len(messages)
-    assert detail["turn_count"] == 3
-    assert detail["total_tokens"] == 3 * 150
-    assert detail["total_cost_usd"] == pytest.approx(0.6)
+    assert detail["turn_count"] == 5
+    assert detail["total_tokens"] == 5 * 150
+    assert detail["main_tokens"] == 5 * 150
+    assert detail["subagent_tokens"] == 5 * 300
+    assert detail["subagent_count"] == 5
+    assert detail["total_cost_usd"] == pytest.approx(0.1 + 0.2 + 0.3 + 99.0 + 88.0)
+    assert detail["subagent_cost_usd"] == pytest.approx(0.4 + 0.5 + 0.6 + 77.0 + 66.0)
     listed = next(row for row in db.list_threads() if row["id"] == thread["id"])
     assert listed["message_count"] == len(messages)
-    assert listed["total_tokens"] == 3 * 150
+    assert listed["total_tokens"] == 5 * 150
+    assert listed["main_tokens"] == 5 * 150
+    assert listed["subagent_tokens"] == 5 * 300
+    assert listed["subagent_count"] == 5
 
     assert db.thread_reported_usage(thread["id"]) == {
-        "turns": 3,
-        "reported_turns": 3,
-        "reported_tokens": 3 * 150,
+        "turns": 5,
+        "reported_turns": 5,
+        "reported_tokens": 5 * 150,
     }
-    assert db.compact_turn_counts(thread["id"], messages[0]["id"]) == (1, 2)
+    assert db.compact_turn_counts(thread["id"], messages[0]["id"]) == (1, 4)
 
 
 def test_message_and_subagent_failure_matrix_and_cold_parity(tmp_path):
@@ -169,30 +178,49 @@ def test_incremental_failure_inserts_and_status_transitions_match_cold(tmp_path,
 
         monkeypatch.setattr(db_module, "_usage_rows_all", counted_full)
 
-        # 新增失败记录不得进入任何缓存，也不得触发全历史重建。
-        _add_message(db, tid, "error", cost=100.0)
+        # 有有效消耗的 error/failed 照实计入，且走增量刷新不触发全历史重建。
+        error_msg = _add_message(db, tid, "error", cost=100.0)
         _add_run(db, tid, done["id"], "run-error", "error", cost=100.0)
         assert full_calls[0] == 0
-        assert db.query_usage_analytics(7)["totals"]["turns"] == 2
-        assert db.query_usage_analytics(7)["totals"]["total_tokens"] == 450
+        result = db.query_usage_analytics(7)
+        assert result["totals"]["turns"] == 4
+        assert result["totals"]["total_tokens"] == 900
         assert full_calls[0] == 0
 
-        # done -> error：usage_revision 立即变化，增量缓存移除主消息与子代理。
+        # 0 Token 且 0 费用的纯启动失败（含带正文的失败子代理）不得计入，也不做文本估算。
+        _add_message(db, tid, "error", tokens=False, cost=0.0)
+        _add_run(db, tid, done["id"], "run-failed-legacy", "Failed", tokens=False, cost=0.0,
+                 content="这段失败回答不应产生任何估算 token")
+        assert db.query_usage_analytics(7)["totals"]["turns"] == 4
+        assert db.query_usage_analytics(7)["totals"]["total_tokens"] == 900
+        assert full_calls[0] == 0
+
+        # 消息 done -> error：有 Token 仍计入，仅有效消耗为 0 时才会被排除。
+        zero_msg = _add_message(db, tid, "done", tokens=False, cost=0.0)
+        assert db.query_usage_analytics(7)["totals"]["turns"] == 5
+        rev = db.usage_revision()
+        db.update_message(zero_msg["id"], status="error")
+        assert db.usage_revision() != rev
+        assert db.query_usage_analytics(7)["totals"]["turns"] == 4
+
         rev = db.usage_revision()
         db.update_message(done["id"], status="error")
         assert db.usage_revision() != rev
-        db.update_subagent_run("run-done", status="failed")
-        assert db.query_usage_analytics(7)["totals"]["turns"] == 0
-        assert db.query_account_model_usage(0) == []
-        assert db.query_provider_spend(PROVIDER)["total_tokens"] == 0
-        assert full_calls[0] == 0
-
-        # error/failed -> done 应重新计入，且与冷启动一致。
+        assert db.query_usage_analytics(7)["totals"]["turns"] == 4
         db.update_message(done["id"], status="done")
-        db.update_subagent_run("run-done", status="done")
-        assert db.query_usage_analytics(7)["totals"]["turns"] == 2
+
+        # 子代理 done -> error：仅正文无 Token 的记录在失败态必须排除。
+        zero_run = _add_run(db, tid, done["id"], "run-zero-done", "done", tokens=False,
+                            cost=0.0, content="有正文但无用量")
+        assert db.query_usage_analytics(7)["totals"]["turns"] == 5
+        rev = db.usage_revision()
+        db.update_subagent_run(zero_run["id"], status="error")
+        assert db.usage_revision() != rev
+        assert db.query_usage_analytics(7)["totals"]["turns"] == 4
         assert full_calls[0] == 0
 
+        # error -> done 状态恢复后结果保持一致，且与冷启动一致。
+        db.update_subagent_run(zero_run["id"], status="done")
         cold = HubDatabase(db_path, read_only=True, initialize=False)
         assert cold.query_usage_analytics(7) == db.query_usage_analytics(7)
         assert cold.query_account_model_usage(0) == db.query_account_model_usage(0)
@@ -233,19 +261,34 @@ def test_repair_false_done_invalidates_usage_and_removes_failed_rows(tmp_path):
             output_tokens=1000,
             cost_usd=8.0,
         )
-        assert db.query_usage_analytics(7)["totals"]["turns"] == 2
+        # 0 Token 的伪成功记录被纠偏为 error 后必须从用量统计中排除。
+        zero = db.add_message(
+            tid,
+            "assistant",
+            "429 您的使用量已超出频率限制",
+            engine="agy",
+            model=MODEL,
+            status="done",
+        )
+        assert db.query_usage_analytics(7)["totals"]["turns"] == 3
 
         rev = db.usage_revision()
         assert db.repair_false_done_error_records() == {
-            "messages": 1,
+            "messages": 2,
             "threads": 1,
             "subagent_runs": 1,
         }
         assert db.usage_revision() != rev
-        assert db.query_usage_analytics(7)["totals"]["turns"] == 0
-        assert db.query_usage_analytics(7)["totals"]["total_tokens"] == 0
-        assert db.query_account_model_usage(0) == []
-        assert db.query_provider_spend("agy")["total_cost_usd"] == 0
+        # 已实际消耗 Token 的 error 记录照实计入，0 Token 的纯失败被排除。
+        analytics = db.query_usage_analytics(7)
+        assert analytics["totals"]["turns"] == 2
+        assert analytics["totals"]["total_tokens"] == 4500
+        assert analytics["totals"]["cost_usd"] == pytest.approx(17.0)
+        accounts = db.query_account_model_usage(0)
+        assert accounts[0]["calls"] == 2
+        assert accounts[0]["total_tokens"] == 4500
+        assert accounts[0]["cost_usd"] == pytest.approx(17.0)
+        assert db.query_provider_spend("agy")["total_cost_usd"] == pytest.approx(17.0)
         assert db.repair_false_done_error_records() == {
             "messages": 0,
             "threads": 0,
@@ -263,22 +306,25 @@ def test_live_progress_excludes_failed_usage_but_keeps_subagent_count(tmp_path):
         _add_run(db, tid, main["id"], "progress-done", "done", cost=0.4)
         _add_run(db, tid, main["id"], "progress-error", "error", cost=8.0)
         _add_run(db, tid, main["id"], "progress-failed", "failed", cost=7.0)
+        # 0 Token 且 0 费用的纯启动失败不计入用量与子代理数量。
+        _add_run(db, tid, main["id"], "progress-zero-failed", "failed",
+                 tokens=False, cost=0.0, content="纯启动失败")
 
         summary = db.get_subagent_progress_summary(tid, main["id"])
         assert summary == {
-            "subagent_tokens": 300,
-            "subagent_cost_usd": pytest.approx(0.4),
+            "subagent_tokens": 900,
+            "subagent_cost_usd": pytest.approx(0.4 + 8.0 + 7.0),
             "subagent_count": 3,
             "subagent_running": 0,
         }
         progress = db.get_live_thread_progress_snapshots([tid])[tid]
-        assert progress["main_tokens"] == 0
-        assert progress["main_cost_usd"] == 0
-        assert progress["subagent_tokens"] == 300
-        assert progress["subagent_cost_usd"] == pytest.approx(0.4)
+        assert progress["main_tokens"] == 150
+        assert progress["main_cost_usd"] == pytest.approx(9.0)
+        assert progress["subagent_tokens"] == 900
+        assert progress["subagent_cost_usd"] == pytest.approx(0.4 + 8.0 + 7.0)
         assert progress["subagent_count"] == 3
-        assert progress["tokens"] == 300
-        assert progress["cost_usd"] == pytest.approx(0.4)
+        assert progress["tokens"] == 1050
+        assert progress["cost_usd"] == pytest.approx(9.0 + 0.4 + 8.0 + 7.0)
     finally:
         db.close()
 
@@ -292,7 +338,7 @@ def test_quota_forecast_excludes_failures_and_invalidates_legacy_samples(tmp_pat
         reset = now + 4 * 3600
         iso = datetime.datetime.fromtimestamp(reset, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
-        def insert(at, inputs, status):
+        def insert(at, inputs, status, cost=1.0):
             msg = db.add_message(
                 tid,
                 "assistant",
@@ -301,7 +347,7 @@ def test_quota_forecast_excludes_failures_and_invalidates_legacy_samples(tmp_pat
                 model="gemini-fixture",
                 status=status,
             )
-            db.update_message(msg["id"], input_tokens=inputs, output_tokens=0, cost_usd=1.0)
+            db.update_message(msg["id"], input_tokens=inputs, output_tokens=0, cost_usd=cost)
             with db._connect() as conn:
                 conn.execute("UPDATE messages SET created_at=? WHERE id=?", (at, msg["id"]))
 
@@ -309,8 +355,11 @@ def test_quota_forecast_excludes_failures_and_invalidates_legacy_samples(tmp_pat
         insert(now - 60, 50_000_000, "done")
         insert(now + 3000, 1_000_000, "done")
         insert(now + 6000, 1_000_000, "done")
+        # 有 Token 的 error/failed 计入窗口；0 Token 且 0 费用的纯启动失败排除。
         insert(now + 4500, 999_000_000, "error")
         insert(now + 5000, 999_000_000, "failed")
+        insert(now + 5500, 0, "error", cost=0.0)
+        insert(now + 5600, 0, "failed", cost=0.0)
 
         bucket = int(round(reset / 600.0) * 600)
         # 首次升级前遗留的旧样本若被复用，会走 delta；新口径必须整体丢弃。
@@ -334,9 +383,9 @@ def test_quota_forecast_excludes_failures_and_invalidates_legacy_samples(tmp_pat
         enriched, _ = attach_quota_forecasts(db, [quota], now_ts=now + 7200)
         forecast = enriched[0]["forecasts"][0]
         assert forecast["method"] == "window"
-        assert forecast["window_tokens"] == 102_000_000
-        assert forecast["window_turns"] == 4
-        assert forecast["sample_turns"] == 4
+        assert forecast["window_tokens"] == 2_100_000_000
+        assert forecast["window_turns"] == 6
+        assert forecast["sample_turns"] == 6
 
         saved = db.get_setting(SAMPLE_SETTING_KEY)
         assert saved["version"] == SAMPLE_SCHEMA_VERSION

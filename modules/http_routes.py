@@ -650,7 +650,9 @@ def _enrich_thread_with_control(runner, thread, control=None):
         thread = runner.enrich_thread_state(thread)
     else:
         thread['running'] = runner.is_running(thread['id'])
-    if control is not None and control.is_cross_slot_thread(thread['id']) and not runner.is_running(thread['id']):
+    # 仅当数据库仍标记为运行中时才采用跨槽运行态覆盖，避免旧槽已终态但跨槽进度缓存尚未清理时把完成会话误判为运行中。
+    if (control is not None and control.is_cross_slot_thread(thread['id'])
+            and not runner.is_running(thread['id']) and thread.get('last_status') == 'running'):
         thread['running'] = True
         _merge_cross_slot_pending(thread, control, thread['id'])
     return thread
@@ -2729,7 +2731,8 @@ def build_api_app(
             for original in items:
                 thread = dict(original)
                 thread_id = str(thread.get('id') or '')
-                if (thread_id in cross_progress or control.is_cross_slot_thread(thread_id)) and not runner.is_running(thread_id):
+                if ((thread_id in cross_progress or control.is_cross_slot_thread(thread_id))
+                        and not runner.is_running(thread_id) and thread.get('last_status') == 'running'):
                     # 缓存中的侧栏线程已经瘦身，跨槽提问变化时需重新合并标量并再次剥离重对象。
                     thread['running'] = True
                     _merge_cross_slot_pending(thread, control, thread_id)
@@ -2771,7 +2774,8 @@ def build_api_app(
                     for key in ('active_turn_id', 'supports_steer', 'supports_interrupt', 'running_input_mode'):
                         thread.pop(key, None)
                     thread['running'] = True
-            if control.is_cross_slot_thread(thread['id']) and not runner.is_running(thread['id']):
+            if (control.is_cross_slot_thread(thread['id']) and not runner.is_running(thread['id'])
+                    and thread.get('last_status') == 'running'):
                 thread['running'] = True
                 _merge_cross_slot_pending(thread, control, thread['id'])
             badge = badges.get(thread['id'])
@@ -2964,6 +2968,11 @@ def build_api_app(
                 admin_panel_url = _hub_config.get_admin_panel_url(db)
             except ValueError:
                 admin_panel_url = ''
+            # 鉴权状态只计算一次并复用于 has_passcode 与 auth 字段，避免重复开销。
+            auth_status = auth_mgr.status_payload(
+                unlocked=True, admin_node_bypass=is_admin_tunnel,
+                local_bypass=_local_direct_bypass(request),
+            )
 
             return {
             "engine_ui_meta": get_engine_ui_meta(),
@@ -3003,14 +3012,8 @@ def build_api_app(
             "pc_status": bridge_mgr.get_public_summary(),
             "pty_exit_id": exit_router.pty_exit_id,
             "peer": peer_info,
-            "has_passcode": bool(auth_mgr.status_payload(
-                unlocked=True, admin_node_bypass=is_admin_tunnel,
-                local_bypass=_local_direct_bypass(request),
-            )["has_password"]),
-            "auth": auth_mgr.status_payload(
-                unlocked=True, admin_node_bypass=is_admin_tunnel,
-                local_bypass=_local_direct_bypass(request),
-            ),
+            "has_passcode": bool(auth_status["has_password"]),
+            "auth": auth_status,
             "ui_prefs": _sanitize_ui_prefs(db.get_setting("ui_prefs") or {}),
             "remote_quota_presets": list(REMOTE_QUOTA_PRESETS),
             "provider_presets": list(PROVIDER_PRESETS),
@@ -6906,11 +6909,17 @@ def build_api_app(
                                 analytics_only: bool = False, quotas_only: bool = False,
                                 stream_multi: bool = False) -> dict[str, Any]:
         if analytics_only:
-            # 7/30 天切换只需要统计：在任何账号、配额、余额、出口或网关探测前早返回。
-            analytics_days = 30 if int(days) == 30 else 7
+            # 仅统计查询：在任何账号、配额、余额、出口或网关探测前早返回；
+            # days 按与常规路径一致的合法范围 1..90 透传，不再把非 30 天强行压成 7 天。
+            try:
+                analytics_days = max(1, min(int(days), 90))
+            except (TypeError, ValueError):
+                analytics_days = 7
             analytics = await asyncio.to_thread(
                 db.query_usage_analytics, days=analytics_days)
             if isinstance(analytics, dict):
+                # 浅拷贝外层新字典包装，避免后续写入 days 或装饰账号时原地修改缓存对象。
+                analytics = dict(analytics)
                 analytics = await asyncio.to_thread(
                     _decorate_analytics_accounts, analytics)
                 analytics["days"] = analytics_days

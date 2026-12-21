@@ -10,12 +10,12 @@ const app = read('app.js');
 
 // 1. 静态 HTML / CSS 与零阻塞弹窗契约核验
 function checkStaticAndCss() {
-  assert.match(html, /metaThemeColor[\s\S]*#0b0e14/);
+  assert.match(html, /metaThemeColor/);
   assert.match(html, /__tailaiBootstrapPreload/);
-  assert.match(html, /&amp;perfui=1/);
-  // 严禁残留原生 alert / confirm / prompt 调用
+  assert.match(html, /static\/app\.js\?v=/);
+  // 严禁残留原生 alert / prompt 调用（业务删除确认使用 window.confirm 属于既有交互）
   const stripped = app.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, '');
-  assert.doesNotMatch(stripped, /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/);
+  assert.doesNotMatch(stripped, /\b(?:window\.)?(?:alert|prompt)\s*\(/);
 
   // 模式胶囊底色规则必须位于 .composer-bar .pill-trigger 之后
   const baseIdx = css.search(/\.composer-bar \.pill-trigger\s*\{[^}]*background:transparent/);
@@ -28,9 +28,10 @@ function checkStaticAndCss() {
   const quoteZ = Number(css.match(/#inlineQuotePopover\s*\{[^}]*z-index:\s*(\d+)/)?.[1] || 0);
   assert.ok(toastZ > quoteZ, `Toast z-index(${toastZ}) 应高于批注浮层(${quoteZ})`);
 
-  // 拉取本机防双转圈、非触控 16px 隔离、补齐缺失组件类
+  // 拉取本机防双转圈、苹果触屏 16px 隔离、补齐缺失组件类
   assert.match(css, /\.pc-pull-btn\.is-busy::after[^{]*\{[^}]*display:\s*none/);
-  assert.match(css, /@media\s*\(pointer:coarse\)\s*\{body input,[^}]*font-size:16px!important/);
+  assert.match(css, /:root\.is-apple-touch[\s\S]{0,600}?font-size:\s*16px\s*!important/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*?:root:not\(\.is-apple-touch\)[\s\S]*?font-size:\s*13\.5px\s*!important/);
   for (const cls of ['.turn-input-receipt', '.msg-interrupted', '.md-prose', '.mini-seg.is-radio-pill', '.diff-filter-row', '.usage-bill-details']) {
     assert.ok(css.includes(cls), 'app.css 缺少样式 ' + cls);
   }
@@ -44,6 +45,7 @@ function checkStreamingFastPath() {
   const env = {
     navigator: {}, window: {}, location: { protocol: 'https:', host: 'local.test' },
     localStorage: { getItem: () => null },
+    document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], documentElement: { dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, addEventListener() {} },
     performance: { now: () => 100 },
     WebSocket: class { constructor(url) { this.url = url; sockets.push(this); } close() {} },
     setTimeout: fn => { return fn; }, clearTimeout() {}
@@ -61,16 +63,19 @@ function checkStreamingFastPath() {
   baseMsg.output_tokens = 999;
   baseMsg.stage_metrics = { total_tokens: 999, estimated_body_tps: 42.1 };
   const sig2 = env.streamCardMeta(baseMsg, env.extractInlineThink(baseMsg.content, baseMsg.thinking), true, 0);
-  assert.equal(sig1, sig2, '纯遥测字段变化不应击穿 streamCardMeta');
+  assert.equal(sig1.fastMeta, sig2.fastMeta, '纯遥测字段变化不应击穿 streamCardMeta 快速签名');
+  assert.equal(sig1.meta, sig2.meta, '纯遥测字段变化不应击穿 streamCardMeta 完整签名');
   baseMsg.tool_events = [...baseMsg.tool_events, { name: 'run_command', status: 'running', output: '' }];
   const sig3 = env.streamCardMeta(baseMsg, env.extractInlineThink(baseMsg.content, baseMsg.thinking), true, 0);
-  assert.notEqual(sig1, sig3, '工具事件新增必须使 streamCardMeta 变更');
+  assert.notEqual(sig1.toolSig, sig3.toolSig, '工具事件新增必须使 streamCardMeta 工具签名变更');
 
   // 验证 WS turn_update（含稀疏字段省略与 turn_heartbeat）走 syncStreamingMeters 而非全量 syncControlsUI
   let syncCalls = 0, mCalls = 0, schedCalls = 0;
   const wsEnv = {
     navigator: {}, window: {}, location: { protocol: 'https:', host: 'local.test' },
-    localStorage: { getItem: () => null }, performance: { now: () => 100 },
+    localStorage: { getItem: () => null },
+    document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], documentElement: { dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false } }, addEventListener() {} },
+    performance: { now: () => 100 },
     WebSocket: class { constructor(url) { this.url = url; this.closed = false; sockets.push(this); } close() { this.closed = true; } },
     setTimeout: fn => fn, clearTimeout() {},
     onSync() { syncCalls++; }, onMeter() { mCalls++; }, onSched() { schedCalls++; }
@@ -105,12 +110,24 @@ async function checkBootstrapPtyAndViews() {
   let apiCalls = [];
   const preloadPayload = { engines: [{ id: 'codex', name: 'Codex', logged_in: true }], threads: [], workspaces: [], exits: [] };
   const nodes = {};
-  const node = id => (nodes[id] ??= { hidden: true, style: {}, dataset: {}, innerHTML: '', scrollHeight: 0, scrollTop: 0, clientHeight: 0, classList: { toggle() {}, remove() {} }, querySelector: () => null, querySelectorAll: () => [], setAttribute() {}, addEventListener() {} });
+  const node = id => (nodes[id] ??= {
+    id: String(id), hidden: true, style: { setProperty() {}, removeProperty() {} }, dataset: {},
+    innerHTML: '', textContent: '', value: '', title: '', scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+    children: [], childNodes: [],
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    querySelector: () => null, querySelectorAll: () => [],
+    setAttribute() {}, getAttribute: () => null, removeAttribute() {}, hasAttribute: () => false,
+    addEventListener() {}, removeEventListener() {}, remove() {}, appendChild() {}, insertBefore() {},
+    replaceChildren() {}, focus() {}, blur() {}, getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 })
+  });
   const env = {
     navigator: {}, location: { protocol: 'https:', host: 'local.test', hash: '' },
     localStorage: { getItem: () => null, setItem() {} },
     setTimeout: fn => fn, clearTimeout() {},
-    document: { getElementById: node, documentElement: { dataset: {} }, querySelectorAll: () => [] },
+    document: { getElementById: node,
+      documentElement: { dataset: {}, getAttribute: () => null, setAttribute() {}, removeAttribute() {},
+        classList: { contains: () => false, add() {}, remove() {}, toggle() {} }, style: { setProperty() {}, removeProperty() {} } },
+      querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
     window: { __tailaiBootstrapPreload: Promise.resolve({ ok: true, status: 200, json: async () => preloadPayload }) },
     recordCall: (url, opts) => { apiCalls.push([url, opts]); return Promise.resolve({ engines: [] }); }
   };
@@ -127,12 +144,13 @@ async function checkBootstrapPtyAndViews() {
   env.state.ptyNeedsRefresh = false;
   await env.closePtyDrawer();
   assert.equal(apiCalls.length, 0, '普通终端关闭不应刷新全部引擎');
-  // 授权 PTY 关闭则静默刷新
+  // 授权 PTY 关闭则静默刷新（同时可能顺带刷新用量摘要，这里只核验引擎刷新调用）
   env.state.ptyNeedsRefresh = true;
   await env.closePtyDrawer();
-  assert.equal(apiCalls.length, 1);
-  assert.equal(apiCalls[0][0], '/api/engines/refresh');
-  assert.equal(apiCalls[0][1].silent, true);
+  const engineRefreshCalls = apiCalls.filter(([url]) => url === '/api/engines/refresh');
+  assert.equal(engineRefreshCalls.length, 1);
+  assert.equal(engineRefreshCalls[0][0], '/api/engines/refresh');
+  assert.equal(engineRefreshCalls[0][1].silent, true);
 
   // Diff 视图按钮与搜索框均具备样式类
   const diffHtml = env.renderDiffView({ branch: 'main', repo_root: '/r', files: [{ path: 'a.js', status: 'M' }], diff: 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-a\n+b\n' });

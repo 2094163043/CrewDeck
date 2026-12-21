@@ -192,7 +192,9 @@
 #sheetBody .ext-repo-section{margin:14px 0;padding-top:12px;border-top:1px solid var(--line)}
 #sheetBody .ext-mcp-market{display:grid;gap:10px;min-width:0}
 #sheetBody .ext-mcp-market .ext-market-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}
-#sheetBody .ext-market-card :is(input,textarea,select),#sheetBody .ext-repo-import-bar :is(input,textarea,select),#sheetBody .ext-hub-tabs input{font-size:16px !important}
+#sheetBody .ext-market-card :is(input,textarea,select),#sheetBody .ext-repo-import-bar :is(input,textarea,select),#sheetBody .ext-hub-tabs input{font-size:13px}
+@media (pointer:coarse){:root:not(.is-apple-touch) #sheetBody :is(.ext-market-card,.ext-repo-import-bar,.ext-hub-tabs) :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:13.5px}}
+:root.is-apple-touch #sheetBody :is(.ext-market-card,.ext-repo-import-bar,.ext-hub-tabs) :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:16px !important}
 @media(max-width:560px){#sheetBody .ext-install-fields{grid-template-columns:minmax(0,1fr)}#sheetBody .ext-hub-tabs button{padding-inline:11px}}
 `);
     style.id = 'extensionsHubStyles';
@@ -263,7 +265,6 @@
       clearTimeout(timer);
       onChange(input.value.trim());
     });
-    input.style.fontSize = '16px';
   }
 
   function renderMarkdownBlock(markdown) {
@@ -314,7 +315,6 @@
         checkbox.className = 'ext-install-target';
         checkbox.value = target.id;
         checkbox.checked = chosen.has(target.id);
-        checkbox.style.fontSize = '16px';
         label.append(checkbox, ' ' + (target.label || target.id));
         wrapper.appendChild(label);
       });
@@ -374,7 +374,6 @@
     const repoInput = el('input', 'soft-input');
     repoInput.type = 'text';
     repoInput.placeholder = '输入 GitHub 仓库路径或链接';
-    repoInput.style.fontSize = '16px';
     const scanBtn = btn('扫描仓库', 'soft-btn', () => void scanRepo());
     const clearRepoBtn = btn('清空扫描结果', 'soft-btn', () => {
       ui.repo = null; ui.repoItems = []; repoSection.hidden = true; repoInput.value = '';
@@ -497,13 +496,11 @@
       const slugInput = el('input', 'soft-input');
       slugInput.value = item.installed_slug || item.slug || slugify(item.name) || ('skill-' + Date.now().toString(36));
       slugInput.placeholder = '自定义安装标识';
-      slugInput.style.fontSize = '16px';
       slugLabel.appendChild(slugInput);
       const overwriteLabel = el('label');
       const overwrite = el('input');
       overwrite.type = 'checkbox';
       overwrite.checked = Boolean(item.installed);
-      overwrite.style.fontSize = '16px';
       overwriteLabel.append(overwrite, ' 覆盖更新');
       fields.append(slugLabel, overwriteLabel);
       holder.appendChild(fields);

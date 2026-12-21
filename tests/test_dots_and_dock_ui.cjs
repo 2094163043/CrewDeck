@@ -232,7 +232,15 @@ test('Dots 表单：默认 90、留空关闭、自定义数值与防缩放提示
   const html = ctx.renderDotsFormHtml();
   assert.match(html, /额度保护阈值/);
   assert.match(html, /id="dotsQuotaGuardInp"[^>]*placeholder="默认 90，留空关闭"/);
-  assert.match(html, /id="dotsQuotaGuardInp"[^>]*style="font-size:16px;"/);
+  // 四个输入框统一使用 .clean-input 服从全局智能分端字号，不再写死内联 16px。
+  assert.match(html, /id="dotsQuotaGuardInp"[^>]*class="clean-input mono"/);
+  assert.doesNotMatch(html, /id="dotsQuotaGuardInp"[^>]*font-size:16px/);
+  assert.match(html, /id="dotsTitleInp"[^>]*class="clean-input"/);
+  assert.doesNotMatch(html, /id="dotsTitleInp"[^>]*font-size:16px/);
+  assert.match(html, /id="dotsGoalInp"[^>]*class="clean-input"/);
+  assert.doesNotMatch(html, /id="dotsGoalInp"[^>]*font-size:16px/);
+  assert.match(html, /id="dotsSchedExprInp"[^>]*class="clean-input mono"/);
+  assert.doesNotMatch(html, /id="dotsSchedExprInp"[^>]*font-size:16px/);
   assert.match(html, /id="dotsQuotaGuardInp"[^>]*value="90"/);
   assert.match(html, /min="1"/);
   assert.match(html, /max="100"/);

@@ -308,7 +308,8 @@
       '.wb-diff code.da-row.da-meta{opacity:.9}',
       '.wb-diff code.da-row.has-annotation{box-shadow:inset 3px 0 0 var(--accent,#4f63eb)}',
       '.da-plus{flex:0 0 20px;width:20px;height:1.6em;margin:0;padding:0;border:0;background:transparent;color:var(--text,var(--ink,#141824));opacity:.28;cursor:pointer;font:600 14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}',
-      '.da-row:hover .da-plus,.da-plus:focus-visible{opacity:1;color:var(--accent,#4f63eb)}',
+      '.da-plus:focus-visible{opacity:1;color:var(--accent,#4f63eb)}',
+      '@media (hover: hover) and (pointer: fine){.da-row:hover .da-plus{opacity:1;color:var(--accent,#4f63eb)}}',
       '.da-ln{flex:0 0 3.4em;text-align:right;padding-right:.55em;color:var(--text,var(--ink,#141824));opacity:.45;user-select:none;-webkit-user-select:none}',
       '.da-code{flex:1 1 auto;white-space:pre}',
       '.da-bubble,.da-editor{white-space:normal;font:13px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:left}',
@@ -320,12 +321,12 @@
       '.da-bubble-text{margin:0 0 6px;white-space:pre-wrap;overflow-wrap:anywhere}',
       '.da-bubble-actions{display:flex;flex-wrap:wrap;gap:6px}',
       '.da-editor{margin:4px 8px 8px 40px;padding:8px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:9px;background:var(--surface,#fff);color:var(--text,var(--ink,#141824));box-shadow:0 6px 18px rgba(0,0,0,.08)}',
-      '.da-input{display:block;width:100%;box-sizing:border-box;min-height:64px;max-height:38vh;padding:8px 9px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:7px;background:var(--bg,#f6f7fa);color:var(--text,var(--ink,#141824));font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:16px;line-height:1.5;resize:vertical;outline:none}',
+      '.da-input{display:block;width:100%;box-sizing:border-box;min-height:64px;max-height:38vh;padding:8px 9px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:7px;background:var(--bg,#f6f7fa);color:var(--text,var(--ink,#141824));font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:13px;line-height:1.5;resize:vertical;outline:none}',
       '.da-input:focus{border-color:var(--accent,#4f63eb);box-shadow:0 0 0 2px rgba(79,99,235,.16)}',
       '.da-editor-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:7px}',
       '.da-hint{flex:1 1 100%;color:var(--text,var(--ink,#141824));opacity:.55;font-size:11.5px;order:-1}',
       '.da-action{border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:6px;background:var(--bg,#f6f7fa);color:var(--text,var(--ink,#141824));padding:5px 9px;font:500 12.5px/1.25 inherit;cursor:pointer;white-space:normal}',
-      '.da-action:hover{border-color:var(--accent,#4f63eb)}',
+      '@media (hover: hover) and (pointer: fine){.da-action:hover{border-color:var(--accent,#4f63eb)}}',
       '.da-action[disabled]{opacity:.45;cursor:not-allowed}',
       '.da-primary{background:var(--accent,#4f63eb);border-color:var(--accent,#4f63eb);color:#fff}',
       '.da-danger{color:#d94862}',
@@ -343,12 +344,15 @@
       // 「全部未提交 / 仅看本轮改动」分段筛选条：纯 CSS 变量 + transform/opacity 过渡。
       '.da-turn-filter{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 8px;padding:3px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:999px;background:var(--surface,#fff);color:var(--text,var(--ink,#141824));width:max-content;max-width:100%}',
       '.da-turn-tab{border:0;border-radius:999px;background:transparent;color:var(--text,var(--ink,#141824));padding:5px 12px;font:500 12.5px/1.4 inherit;cursor:pointer;white-space:nowrap;opacity:.72;transition:opacity .16s ease,transform .16s ease,background-color .16s ease,color .16s ease;will-change:transform}',
-      '.da-turn-tab:hover{opacity:1}',
+      '@media (hover: hover) and (pointer: fine){.da-turn-tab:hover{opacity:1}}',
       '.da-turn-tab:active{transform:scale(.97)}',
       '.da-turn-tab.is-on{background:var(--accent,#4f63eb);color:#fff;opacity:1}',
       '.da-turn-note{flex:1 1 100%;padding:0 9px 3px;color:var(--text,var(--ink,#141824));opacity:.6;font-size:11.5px}',
       ':root[data-theme="dark"] .da-turn-filter{background:var(--surface,#161922);border-color:rgba(255,255,255,.10)}',
-      '@media (max-width:640px){.da-turn-filter{width:100%}.da-turn-tab{flex:1 1 auto}}'
+      '@media (max-width:640px){.da-turn-filter{width:100%}.da-turn-tab{flex:1 1 auto}}',
+      // 框内字号智能分端自适应：桌面 13px、非苹果触屏 13.5px、苹果触屏文本输入 16px 防放大。
+      '@media (pointer: coarse){:root:not(.is-apple-touch) .da-input{font-size:13.5px}}',
+      ':root.is-apple-touch .da-input{font-size:16px !important}'
     ].join('\n');
     const head = doc.head || doc.documentElement;
     if (head && typeof head.appendChild === 'function') head.appendChild(style);

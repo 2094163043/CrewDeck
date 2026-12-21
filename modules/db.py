@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import datetime
 from collections import deque
 from contextlib import closing
@@ -14,6 +15,7 @@ import socket
 import threading
 import time
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +33,8 @@ from . import workspace_checkpoint as workspace_cp
 
 _LEASE_START_RE = re.compile(r'^(?P<instance>.+)\|start=(?P<ticks>\d+)$')
 _WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+# 配置缓存缺失键哨兵，用于区分“未配置”与配置值为 None。
+_MISSING = object()
 
 
 def _proc_start_time(pid: int) -> int | None:
@@ -164,11 +168,43 @@ def _extract_last_tool_summary_json(tool_events_or_json) -> str:
         return ''
 
 
+# 冷表大字段透明压缩前缀：历史明文数据无需迁移，读取时按前缀自动识别解压。
+_BLOB_ZLIB_PREFIX = '__ZLIB_B64__:'
+_BLOB_ZLIB_THRESHOLD = 4096
+
+
+def _decode_blob_text(value):
+    """透明解压 subagent_run_blobs 大字段；非压缩前缀或损坏数据按原文兼容返回。"""
+    if isinstance(value, str) and value.startswith(_BLOB_ZLIB_PREFIX):
+        try:
+            packed = base64.b64decode(value[len(_BLOB_ZLIB_PREFIX):].encode('ascii'), validate=True)
+            return zlib.decompress(packed).decode('utf-8')
+        except Exception:
+            # 前缀碰撞或历史损坏数据安全降级为原文，绝不破坏读取链路。
+            return value
+    return value
+
+
+def _encode_blob_text(value):
+    """写入 subagent_run_blobs 前透明压缩超 4KB 文本；小字段与已压缩值原样保存。"""
+    if not isinstance(value, str) or len(value) <= _BLOB_ZLIB_THRESHOLD:
+        return value
+    if value.startswith(_BLOB_ZLIB_PREFIX):
+        return value
+    try:
+        packed = zlib.compress(value.encode('utf-8'), 6)
+        return _BLOB_ZLIB_PREFIX + base64.b64encode(packed).decode('ascii')
+    except Exception:
+        return value
+
+
 def _upsert_subagent_run_blobs(conn, run_id: str, values: dict, *, preserve_existing: bool = False) -> None:
     """仅更新本次传入的冷表列，避免增量思考或工具更新覆盖其他大字段。"""
     if not values:
         return
     names = list(values)
+    # 写入冷表时透明压缩超过阈值的大字段，主表保留明文以兼容旧槽 SQL 与 json 函数。
+    encoded = {name: _encode_blob_text(value) for name, value in values.items()}
     updates = []
     for name in names:
         if preserve_existing:
@@ -180,7 +216,7 @@ def _upsert_subagent_run_blobs(conn, run_id: str, values: dict, *, preserve_exis
     conn.execute(
         f"INSERT INTO subagent_run_blobs (run_id,{','.join(names)}) "
         f"VALUES (?,{','.join('?' for _ in names)}) ON CONFLICT(run_id) DO UPDATE SET {','.join(updates)}",
-        (run_id, *values.values()))
+        (run_id, *encoded.values()))
 
 
 def _api_steps_counts(metrics, counts) -> tuple[int, int, int, int]:
@@ -358,6 +394,14 @@ def _legacy_usage_cached(cache_key) -> bool:
 def _estimate_legacy_subagent_usage(row) -> tuple[int, int, int, int]:
     """按方案 B 估计旧执行记录，不回写历史数据，并按 (run_id, updated_at) 缓存结果。"""
     keys = row.keys() if hasattr(row, 'keys') else ()
+    # error/failed 记录绝不做文本估算，避免把报错堆栈估算成虚假 token。
+    status = ''
+    for field in ('usage_status', 'msg_status', 'status'):
+        if field in keys:
+            status = row[field]
+            break
+    if str(status or '').strip().lower() in ('error', 'failed'):
+        return (0, 0, 0, 0)
     cache_key = _legacy_usage_cache_key(row)
     if cache_key is not None:
         with _LEGACY_USAGE_CACHE_LOCK:
@@ -400,6 +444,15 @@ def _is_failed_usage_status(status: Any) -> bool:
     return str(status or '').strip().lower() in _FAILED_USAGE_STATUSES
 
 
+def _row_usage_status(row) -> str:
+    """从归一化行中提取状态字段，供失败记录判定与旧子代理估算跳过。"""
+    keys = row.keys() if hasattr(row, 'keys') else ()
+    for field in ('usage_status', 'msg_status', 'status'):
+        if field in keys:
+            return str(row[field] or '')
+    return ''
+
+
 def _id_batches(ids, size=400):
     """按主键去重后分批，单批最多 400 个参数，避免触碰 SQLite 变量上限。"""
     seen = set()
@@ -414,6 +467,7 @@ def _id_batches(ids, size=400):
 
 _USAGE_MESSAGE_COLUMNS = """engine, model, duration_ms, input_tokens, cached_tokens, output_tokens,
                reasoning_tokens, cost_usd, created_at, id AS msg_id, status AS msg_status,
+               status AS usage_status,
                LENGTH(CAST(COALESCE(stage_metrics_json, '') AS BLOB)) AS sm_len, 0 AS is_subagent,
                NULL AS task, NULL AS thinking, NULL AS content, NULL AS tool_events_json, 0 AS tool_count,
                NULL AS run_id, 0.0 AS run_updated_at, NULL AS billing_provider_id,
@@ -421,22 +475,60 @@ _USAGE_MESSAGE_COLUMNS = """engine, model, duration_ms, input_tokens, cached_tok
 
 _USAGE_RUN_COLUMNS = """harness AS engine, model, duration_ms, input_tokens, cached_tokens, output_tokens,
                reasoning_tokens, cost_usd, created_at, NULL AS msg_id, NULL AS msg_status,
+               status AS usage_status,
                LENGTH(CAST(COALESCE(stage_metrics_json, '') AS BLOB)) AS sm_len, 1 AS is_subagent,
                NULL AS task, NULL AS thinking, NULL AS content, NULL AS tool_events_json, tool_count,
                id AS run_id, updated_at AS run_updated_at, NULL AS billing_provider_id,
                NULL AS billing_model, NULL AS sm_json,
-               CASE WHEN input_tokens = 0 AND output_tokens = 0 THEN 1 ELSE 0 END AS needs_legacy"""
+               CASE WHEN COALESCE(input_tokens, 0) = 0 AND COALESCE(output_tokens, 0) = 0
+                    THEN 1 ELSE 0 END AS needs_legacy"""
 
 _FAILED_USAGE_STATUSES = ('error', 'failed')
-_FAILED_USAGE_SQL = "LOWER(COALESCE(status, '')) NOT IN ('error', 'failed')"
 
-_USAGE_MESSAGE_WHERE = f"inherited=0 AND role='assistant' AND exit_id!='pc_imported' AND {_FAILED_USAGE_SQL}"
 
-_USAGE_RUN_WHERE = f"""({_FAILED_USAGE_SQL}) AND ((NOT (input_tokens = 0 AND output_tokens = 0) OR cost_usd > 0 OR tool_count > 0 OR
-                 thinking != '' OR content != '' OR tool_events_json NOT IN ('[]','') OR
-                 thinking_len > 0 OR last_tool_summary_json != '' OR
-                 EXISTS (SELECT 1 FROM subagent_run_blobs b WHERE b.run_id=subagent_runs.id AND
-                         (b.thinking != '' OR b.tool_events_json NOT IN ('[]', '')))))"""
+def _usage_effective_sql(alias: str = '') -> str:
+    """有效消耗判定：任一 token 字段或费用大于 0 即视为已实际产生消耗。"""
+    prefix = f"{alias}." if alias else ''
+    return (f"(COALESCE({prefix}input_tokens, 0) > 0 OR COALESCE({prefix}cached_tokens, 0) > 0 "
+            f"OR COALESCE({prefix}output_tokens, 0) > 0 OR COALESCE({prefix}reasoning_tokens, 0) > 0 "
+            f"OR COALESCE({prefix}cost_usd, 0) > 0)")
+
+
+def _failed_usage_sql(alias: str = '') -> str:
+    """失败状态仅在有效消耗 > 0 时计入，全 0 的纯启动失败排除。"""
+    prefix = f"{alias}." if alias else ''
+    return (f"(LOWER(COALESCE({prefix}status, '')) NOT IN ('error', 'failed') "
+            f"OR {_usage_effective_sql(alias)})")
+
+
+def _usage_is_effective(*counts: Any) -> bool:
+    """Python 侧有效消耗判定，与 SQL 口径保持一致。"""
+    for value in counts:
+        try:
+            if float(value or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+# 有效消耗判定：任一 token 字段或费用大于 0 即视为已实际产生消耗。
+_USAGE_EFFECTIVE_SQL = _usage_effective_sql()
+# 失败状态仅在有效消耗 > 0 时计入，全 0 的纯启动失败排除。
+_FAILED_USAGE_SQL = _failed_usage_sql()
+# 流式/运行中记录在 0 消耗阶段不虚增轮次，写入有效消耗后立即纳入统计。
+_USAGE_MESSAGE_WHERE = (f"inherited=0 AND role='assistant' AND exit_id!='pc_imported' "
+                        f"AND {_FAILED_USAGE_SQL} "
+                        f"AND (LOWER(COALESCE(status, '')) != 'streaming' OR {_USAGE_EFFECTIVE_SQL})")
+_USAGE_RUN_CONTENT_SQL = """(NOT (COALESCE(input_tokens, 0) = 0 AND COALESCE(output_tokens, 0) = 0)
+                 OR COALESCE(cost_usd, 0) > 0 OR COALESCE(tool_count, 0) > 0
+                 OR COALESCE(thinking, '') != '' OR COALESCE(content, '') != ''
+                 OR COALESCE(tool_events_json, '[]') NOT IN ('[]','')
+                 OR COALESCE(thinking_len, 0) > 0 OR COALESCE(last_tool_summary_json, '') != ''
+                 OR EXISTS (SELECT 1 FROM subagent_run_blobs b WHERE b.run_id=subagent_runs.id AND
+                         (b.thinking != '' OR b.tool_events_json NOT IN ('[]', ''))))"""
+_USAGE_RUN_WHERE = (f"((LOWER(COALESCE(status, '')) NOT IN ('error', 'failed', 'running') "
+                    f"AND {_USAGE_RUN_CONTENT_SQL}) OR {_USAGE_EFFECTIVE_SQL})")
 
 
 def _hydrate_usage_rows(conn, rows):
@@ -468,6 +560,9 @@ def _hydrate_usage_rows(conn, rows):
             else:
                 msg_ids.append(int(row['msg_id']))
         if row['is_subagent'] and row['needs_legacy']:
+            # 失败且无有效消耗的记录不参与旧子代理文本估算，跳过正文大列补查。
+            if _is_failed_usage_status(_row_usage_status(row)):
+                continue
             legacy_key = _legacy_usage_cache_key(row)
             if not _legacy_usage_cached(legacy_key):
                 legacy_ids.append(str(row['run_id']))
@@ -529,7 +624,8 @@ def _hydrate_usage_rows(conn, rows):
                 f'WHERE subagent_runs.id IN ({marks})', batch
             ):
                 legacy_by_id[str(item['id'])] = (
-                    item['task'], item['thinking'], item['content'], item['tool_events_json'])
+                    item['task'], _decode_blob_text(item['thinking']), item['content'],
+                    _decode_blob_text(item['tool_events_json']))
         for row in rows:
             values = legacy_by_id.get(str(row['run_id'])) if row['run_id'] is not None else None
             if values is not None:
@@ -583,7 +679,8 @@ def _usage_entries(rows, multipliers):
         engine, model = str(row['engine'] or 'agy'), str(row['model'] or '')
         counts = _usage_token_counts(row)
         if row['is_subagent'] and not (counts[0] or counts[2]):
-            counts = _estimate_legacy_subagent_usage(row)
+            if not _is_failed_usage_status(_row_usage_status(row)):
+                counts = _estimate_legacy_subagent_usage(row)
             if not any(counts) and not row['cost_usd']:
                 continue
         payer = row['billing_provider_id'] or engine
@@ -597,7 +694,8 @@ def _usage_record(row, multipliers):
     engine, model = str(row['engine'] or 'agy'), str(row['model'] or '')
     counts = _usage_token_counts(row)
     if row['is_subagent'] and not (counts[0] or counts[2]):
-        counts = _estimate_legacy_subagent_usage(row)
+        if not _is_failed_usage_status(_row_usage_status(row)):
+            counts = _estimate_legacy_subagent_usage(row)
         if not any(counts) and not row['cost_usd']:
             return None
     payer = row['billing_provider_id'] or engine
@@ -767,6 +865,10 @@ class HubDatabase:
         self._usage_mutation_seq = 0
         self._usage_mutations: deque = deque(maxlen=4096)
         self._known_data_version: int | None = None
+        # 热点配置进程内缓存：以本地 settings 写版本号 + 跨进程 data_version 作为失效戳。
+        self._settings_cache_lock = threading.RLock()
+        self._settings_rev: int = 0
+        self._settings_cache: dict[str, tuple[tuple, Any]] = {}
         self._list_watermark: tuple | None = None
         self._ui_prefs_watermark: float | None = None
         self._usage_watermark: tuple | None = None
@@ -808,6 +910,9 @@ class HubDatabase:
             self._provider_spend_cache.clear()
             self._usage_mutation_seq = 0
             self._usage_mutations.clear()
+        with self._settings_cache_lock:
+            self._settings_cache.clear()
+            self._settings_rev += 1
         with self._usage_cache_lock:
             self._usage_rows_state = None
             self._account_usage_state = None
@@ -976,21 +1081,22 @@ class HubDatabase:
         if self._usage_watermark is not None and self._usage_watermark_dv == dv:
             return self._usage_watermark
         try:
+            # 水位线谓词与主统计过滤条件严格一致，流式实时写入有效 Token 时同样触发缓存失效。
             m_row = obs.execute(
                 "SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(SUM(input_tokens),0), "
                 "COALESCE(SUM(cached_tokens),0), COALESCE(SUM(output_tokens),0), "
                 "COALESCE(SUM(reasoning_tokens),0), COALESCE(ROUND(SUM(cost_usd), 6), 0) "
-                "FROM messages WHERE inherited=0 AND role='assistant' AND exit_id!='pc_imported' "
-                f"AND {_FAILED_USAGE_SQL} AND status != 'streaming'"
+                f"FROM messages WHERE {_USAGE_MESSAGE_WHERE}"
             ).fetchone()
             r_row = obs.execute(
                 "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cached_tokens),0), "
                 "COALESCE(SUM(output_tokens),0), COALESCE(SUM(reasoning_tokens),0), "
                 "COALESCE(ROUND(SUM(cost_usd), 6), 0), COALESCE(MAX(finished_at), 0) "
-                f"FROM subagent_runs WHERE {_FAILED_USAGE_SQL} AND status != 'running'"
+                f"FROM subagent_runs WHERE {_USAGE_RUN_WHERE}"
             ).fetchone()
             s_rows = obs.execute(
-                "SELECT key, updated_at FROM settings WHERE key IN ('custom_providers', 'openai_official_config')"
+                "SELECT key, updated_at FROM settings WHERE key IN "
+                "('custom_providers', 'openai_official_config', 'model_metadata_overrides')"
             ).fetchall()
             settings_wm = tuple(sorted((str(r[0]), float(r[1] or 0.0)) for r in s_rows))
             watermark = (
@@ -1038,6 +1144,7 @@ class HubDatabase:
         affects_usage: bool = False,
         all_threads: bool = False,
         affects_ui_prefs: bool = False,
+        affects_settings: bool = False,
         usage_mutation=None,
     ) -> None:
         # 仅在事务真正提交后刷新内部已观测的 data_version，确保流式中间刷新不会误伤其他会话缓存。
@@ -1063,6 +1170,10 @@ class HubDatabase:
                 self._list_rev += 1
             if affects_usage:
                 self._usage_rev += 1
+            if affects_settings:
+                # settings 变更后递增本地版本号，确保配置缓存立即失效。
+                with self._settings_cache_lock:
+                    self._settings_rev += 1
             if thread_id:
                 self._thread_revs[thread_id] = self._thread_revs.get(thread_id, 0) + 1
             if usage_mutation is not None or affects_usage or all_threads:
@@ -1191,6 +1302,8 @@ class HubDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id, id);
                 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+                CREATE INDEX IF NOT EXISTS idx_messages_thread_role_id ON messages(thread_id, role, id);
+                CREATE INDEX IF NOT EXISTS idx_messages_thread_status ON messages(thread_id, status);
                 CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(pinned DESC, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS subagent_runs (
@@ -1239,6 +1352,8 @@ class HubDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_subagent_runs_msg ON subagent_runs(thread_id, message_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent ON subagent_runs(parent_run_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_subagent_runs_thread_status ON subagent_runs(thread_id, status);
+                CREATE INDEX IF NOT EXISTS idx_subagent_runs_status_created ON subagent_runs(status, created_at);
 
                 CREATE TABLE IF NOT EXISTS subagent_run_blobs (
                     run_id TEXT PRIMARY KEY,
@@ -1575,12 +1690,15 @@ class HubDatabase:
                 if not batch:
                     break
                 for row in batch:
-                    thinking = row['thinking'] or ''
-                    tool_events = row['tool_events_json'] or '[]'
+                    thinking = _decode_blob_text(row['thinking']) or ''
+                    tool_events = _decode_blob_text(row['tool_events_json']) or '[]'
+                    file_changes = _decode_blob_text(row['file_changes_json']) or '[]'
+                    resume_context = _decode_blob_text(row['resume_context_json']) or '[]'
                     conn.execute(
                         'INSERT OR REPLACE INTO subagent_run_blobs '
                         '(run_id,thinking,tool_events_json,file_changes_json,resume_context_json) VALUES (?,?,?,?,?)',
-                        (row['id'], thinking, tool_events, row['file_changes_json'], row['resume_context_json']))
+                        (row['id'], _encode_blob_text(thinking), _encode_blob_text(tool_events),
+                         _encode_blob_text(file_changes), _encode_blob_text(resume_context)))
                     conn.execute(
                         'UPDATE subagent_runs SET thinking_len=?, thinking_tail=?, last_tool_summary_json=?, '
                         "thinking='', tool_events_json='[]', file_changes_json='[]', resume_context_json='[]' WHERE id=?",
@@ -1949,7 +2067,7 @@ class HubDatabase:
                 row = conn.execute("SELECT t.*, c.value_json AS _model_choice FROM threads t "
                     "LEFT JOIN settings c ON c.key='thread_model_choice:'||t.id WHERE t.id=?", (tid,)).fetchone()
                 created = self._row_to_thread(row)
-            self._after_write(thread_id=tid, affects_list=True)
+            self._after_write(thread_id=tid, affects_list=True, affects_settings=True)
             return created
 
     def fork_thread(self, parent_id: str, anchor: int) -> dict:
@@ -1980,20 +2098,21 @@ class HubDatabase:
                     SELECT ?,1,CASE WHEN status='streaming' THEN 'interrupted' ELSE status END,{fields}
                     FROM messages WHERE thread_id=? AND id<=? ORDER BY id""", (child, parent_id, anchor))
                 forked = self._thread_from_conn(conn, child)
-            self._after_write(thread_id=child, affects_list=True, usage_mutation=('ambiguous',))
+            self._after_write(thread_id=child, affects_list=True, affects_settings=True,
+                              usage_mutation=('ambiguous',))
             return forked
 
-    _thread_query = """SELECT t.*, c.value_json AS _model_choice,
+    _thread_query = f"""SELECT t.*, c.value_json AS _model_choice,
                        (SELECT content FROM messages m WHERE m.thread_id = t.id ORDER BY m.id DESC LIMIT 1) AS last_preview,
                        (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count,
-                (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS turn_count,
-                (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS total_tokens,
-                (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS main_tokens,
-                (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS total_cost_usd,
-                (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed')) AS main_cost_usd,
-                (SELECT COALESCE(SUM(r.input_tokens+r.output_tokens),0) FROM subagent_runs r WHERE r.thread_id=t.id AND LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed')) AS subagent_tokens,
-                (SELECT COUNT(*) FROM subagent_runs r WHERE r.thread_id=t.id AND LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') AND (r.input_tokens+r.output_tokens > 0 OR r.cost_usd > 0)) AS subagent_count,
-                (SELECT ROUND(COALESCE(SUM(r.cost_usd),0),6) FROM subagent_runs r WHERE r.thread_id=t.id AND LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed')) AS subagent_cost_usd,
+                (SELECT COUNT(*) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND {_failed_usage_sql('m')}) AS turn_count,
+                (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND {_failed_usage_sql('m')}) AS total_tokens,
+                (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND {_failed_usage_sql('m')}) AS main_tokens,
+                (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND {_failed_usage_sql('m')}) AS total_cost_usd,
+                (SELECT ROUND(COALESCE(SUM(cost_usd),0),6) FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' AND {_failed_usage_sql('m')}) AS main_cost_usd,
+                (SELECT COALESCE(SUM(r.input_tokens+r.output_tokens),0) FROM subagent_runs r WHERE r.thread_id=t.id AND {_failed_usage_sql('r')}) AS subagent_tokens,
+                (SELECT COUNT(*) FROM subagent_runs r WHERE r.thread_id=t.id AND {_failed_usage_sql('r')} AND (r.input_tokens+r.output_tokens > 0 OR r.cost_usd > 0)) AS subagent_count,
+                (SELECT ROUND(COALESCE(SUM(r.cost_usd),0),6) FROM subagent_runs r WHERE r.thread_id=t.id AND {_failed_usage_sql('r')}) AS subagent_cost_usd,
                 (SELECT model FROM messages m WHERE m.thread_id=t.id AND inherited=0 AND role='assistant' ORDER BY id DESC LIMIT 1) AS last_model
                 FROM threads t LEFT JOIN settings c ON c.key='thread_model_choice:'||t.id"""
 
@@ -2083,7 +2202,7 @@ class HubDatabase:
                 self.set_setting('inbox_manual_confirms', confirms)
             self._after_write(affects_list=True)
 
-    _thread_list_query = """
+    _thread_list_query = f"""
         WITH top_threads AS (
             SELECT t.id, t.title, t.title_source, t.workspace_dir, t.preferred_engine,
                    t.preferred_model, t.preferred_effort, t.preferred_exit, t.permission_mode,
@@ -2097,8 +2216,8 @@ class HubDatabase:
         msg_stats AS (
             SELECT m.thread_id,
                    COUNT(*) AS message_count,
-                   COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed') THEN m.input_tokens + m.output_tokens ELSE 0 END), 0) AS total_tokens,
-                   ROUND(COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' AND LOWER(COALESCE(m.status, '')) NOT IN ('error', 'failed') THEN m.cost_usd ELSE 0 END), 0), 6) AS main_cost_usd,
+                   COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' AND {_failed_usage_sql('m')} THEN m.input_tokens + m.output_tokens ELSE 0 END), 0) AS total_tokens,
+                   ROUND(COALESCE(SUM(CASE WHEN m.inherited=0 AND m.role='assistant' AND {_failed_usage_sql('m')} THEN m.cost_usd ELSE 0 END), 0), 6) AS main_cost_usd,
                    MAX(m.id) AS last_msg_id
             FROM messages m
             INNER JOIN top_threads tt ON tt.id = m.thread_id
@@ -2106,9 +2225,9 @@ class HubDatabase:
         ),
         sub_stats AS (
             SELECT r.thread_id,
-                   COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.input_tokens + r.output_tokens ELSE 0 END), 0) AS subagent_tokens,
-                   COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') AND (r.input_tokens + r.output_tokens > 0 OR r.cost_usd > 0) THEN 1 ELSE 0 END), 0) AS subagent_count,
-                   ROUND(COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.cost_usd ELSE 0 END), 0), 6) AS subagent_cost_usd
+                   COALESCE(SUM(CASE WHEN {_failed_usage_sql('r')} THEN r.input_tokens + r.output_tokens ELSE 0 END), 0) AS subagent_tokens,
+                   COALESCE(SUM(CASE WHEN {_failed_usage_sql('r')} AND (r.input_tokens + r.output_tokens > 0 OR r.cost_usd > 0) THEN 1 ELSE 0 END), 0) AS subagent_count,
+                   ROUND(COALESCE(SUM(CASE WHEN {_failed_usage_sql('r')} THEN r.cost_usd ELSE 0 END), 0), 6) AS subagent_cost_usd
             FROM top_threads tt
             CROSS JOIN subagent_runs r ON r.thread_id = tt.id
             GROUP BY r.thread_id
@@ -2171,7 +2290,7 @@ class HubDatabase:
 
     def list_threads_with_last_messages(self, limit: int = 100) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         """单次聚合查询返回会话列表与末条消息片段，供侧栏与待办归类共享，消除重复回表。"""
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute(self._thread_list_query, (limit,)).fetchall()
         out: list[dict[str, Any]] = []
         last_messages: dict[str, dict[str, Any]] = {}
@@ -2327,7 +2446,7 @@ class HubDatabase:
                 self._write_thread_choice(conn, thread_id, choice)
                 row = conn.execute(self._thread_query + " WHERE t.id = ?", (thread_id,)).fetchone()
                 updated = self._row_to_thread(row) if row else None
-            self._after_write(thread_id=thread_id, affects_list=True)
+            self._after_write(thread_id=thread_id, affects_list=True, affects_settings=True)
             return updated
 
     def delete_thread(self, thread_id: str) -> bool:
@@ -2347,7 +2466,8 @@ class HubDatabase:
                     # Dot/Muse 空间绑定联动清理：仅解除绑定关系，不动记忆与审批审计记录。
                     conn.execute("DELETE FROM space_threads WHERE thread_id=?", (thread_id,))
             if deleted:
-                self._after_write(thread_id=thread_id, affects_list=True, affects_usage=True)
+                self._after_write(thread_id=thread_id, affects_list=True, affects_usage=True,
+                                  affects_settings=True)
                 self.clear_manual_confirm(thread_id)
             return deleted
 
@@ -2739,20 +2859,24 @@ class HubDatabase:
                 self._before_write()
 
                 def effective_blob(name):
-                    main_value = current[name]
+                    main_value = _decode_blob_text(current[name])
                     if name == 'thinking':
-                        return main_value if main_value != '' else (current['_blob_' + name] or '')
+                        return main_value if main_value != '' else (_decode_blob_text(current['_blob_' + name]) or '')
                     if main_value not in ('', '[]'):
                         return main_value
-                    return current['_blob_' + name] or '[]'
+                    return _decode_blob_text(current['_blob_' + name]) or '[]'
 
                 _upsert_subagent_run_blobs(conn, run_id, blob_values)
                 terminal = values.get('status', current['status']) != 'running'
                 if terminal:
                     # 兼容旧槽直接写主表的大字段：仅在冷表为空时补入，随后主表瘦身。
-                    pending = {name: current[name] for name in
-                               ('thinking', 'tool_events_json', 'file_changes_json', 'resume_context_json')
-                               if name not in blob_values and current[name] not in ('', '[]')}
+                    pending = {}
+                    for name in ('thinking', 'tool_events_json', 'file_changes_json', 'resume_context_json'):
+                        if name in blob_values:
+                            continue
+                        raw_value = _decode_blob_text(current[name])
+                        if raw_value not in ('', '[]'):
+                            pending[name] = raw_value
                     _upsert_subagent_run_blobs(conn, run_id, pending, preserve_existing=True)
                 if 'thinking' in blob_values:
                     thinking = blob_values['thinking']
@@ -2779,12 +2903,15 @@ class HubDatabase:
                 conn.execute('UPDATE subagent_runs SET ' + ', '.join(f'{key}=?' for key in main_values) +
                              ' WHERE id=?', (*main_values.values(), run_id))
                 row = conn.execute(self._run_detail_sql + ' WHERE r.id=?', (run_id,)).fetchone()
-            affects_usage = ((row['status'] != 'running' or 'status' in values)
-                             and (bool(blob_values) or any(key in values for key in (
-                                 *_SUBAGENT_USAGE_FIELDS, 'stage_metrics_json', 'content', 'tool_count', 'model'))))
-            if 'status' in values:
-                affects_usage = affects_usage or (
-                    _is_failed_usage_status(current_status) != _is_failed_usage_status(values['status']))
+            status_changed = ('status' in values
+                              and str(values.get('status') or '') != str(current_status or ''))
+            usage_fields_changed = any(
+                key in values for key in (*_SUBAGENT_USAGE_FIELDS, 'stage_metrics_json', 'model'))
+            # 流式写入 token/cost/阶段指标或任何状态变化都必须立即刷新用量缓存。
+            affects_usage = (
+                status_changed or usage_fields_changed
+                or (row['status'] != 'running'
+                    and (bool(blob_values) or any(key in values for key in ('content', 'tool_count')))))
             # 侧栏对话级聚合依赖 token/cost 与终态状态；纯心跳未改变这些列时不推进列表版本。
             usage_changed = any(
                 key in values
@@ -2810,6 +2937,11 @@ class HubDatabase:
             self._before_write()
             with self._connect() as conn:
                 conn.execute('BEGIN IMMEDIATE')
+                running_ids = [
+                    str(item['id']) for item in conn.execute(
+                        "SELECT id FROM subagent_runs WHERE thread_id=? AND message_id=? AND status='running'",
+                        (thread_id, message_id)).fetchall()
+                ]
                 sql = ("UPDATE subagent_runs SET status='interrupted', updated_at=?, finished_at=?")
                 params = [now, now]
                 if error_text:
@@ -2819,7 +2951,10 @@ class HubDatabase:
                 params.extend((thread_id, message_id))
                 changed = conn.execute(sql, params).rowcount
             if changed:
-                self._after_write(affects_list=False, affects_usage=False, thread_id=thread_id)
+                usage_mutation = (('run_update', running_ids[0])
+                                  if len(running_ids) == 1 else None)
+                self._after_write(affects_list=False, affects_usage=True, thread_id=thread_id,
+                                  usage_mutation=usage_mutation)
             return changed
 
     def reap_dead_subagent_runs(
@@ -2864,7 +2999,10 @@ class HubDatabase:
                     (now, now, error_text, *dead_ids),
                 ).rowcount
             if changed:
-                self._after_write(affects_list=False, affects_usage=False, thread_id=thread_id)
+                usage_mutation = (('run_update', dead_ids[0])
+                                  if len(dead_ids) == 1 else None)
+                self._after_write(affects_list=False, affects_usage=True, thread_id=thread_id,
+                                  usage_mutation=usage_mutation)
             return changed
 
     @staticmethod
@@ -2904,8 +3042,11 @@ class HubDatabase:
         merged = dict(row)
         for key in ('thinking', 'tool_events_json', 'file_changes_json', 'resume_context_json'):
             blob_value = merged.pop('_blob_' + key, None)
+            blob_value = _decode_blob_text(blob_value)
             if blob_value is not None and (blob_value != '' if key == 'thinking' else blob_value not in ('', '[]')):
                 merged[key] = blob_value
+            if key in merged:
+                merged[key] = _decode_blob_text(merged[key])
         for key in ('last_tool_summary_json', 'thinking_len', 'thinking_tail'):
             merged.pop(key, None)
         run = HubDatabase._run_usage_record(merged)
@@ -2944,9 +3085,9 @@ class HubDatabase:
                 if not row:
                     return None
                 # 已瘦身记录从冷表读回，旧槽仍写主表的记录同样可回退处理。
-                changes_json = row['file_changes_json']
+                changes_json = _decode_blob_text(row['file_changes_json'])
                 if changes_json in ('', '[]'):
-                    changes_json = row['_blob_file_changes_json'] or '[]'
+                    changes_json = _decode_blob_text(row['_blob_file_changes_json']) or '[]'
                 changes = json.loads(changes_json)
                 for item in changes:
                     if item.get('path') == file_path:
@@ -3059,9 +3200,10 @@ class HubDatabase:
             return dict(subagent_tokens=0, subagent_cost_usd=0.0, subagent_count=0, subagent_running=0)
         with closing(self._reader()) as conn:
             row = conn.execute(
-                "SELECT COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') THEN input_tokens + output_tokens ELSE 0 END),0), "
-                "COALESCE(SUM(CASE WHEN LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') THEN cost_usd ELSE 0 END),0.0), "
-                "COUNT(*), COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0) "
+                f"SELECT COALESCE(SUM(CASE WHEN {_failed_usage_sql()} THEN input_tokens + output_tokens ELSE 0 END),0), "
+                f"COALESCE(SUM(CASE WHEN {_failed_usage_sql()} THEN cost_usd ELSE 0 END),0.0), "
+                f"SUM(CASE WHEN {_failed_usage_sql()} THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0) "
                 "FROM subagent_runs WHERE thread_id=? AND message_id=?",
                 (normalized_thread_id, normalized_message_id),
             ).fetchone()
@@ -3094,16 +3236,16 @@ class HubDatabase:
                            WHERE m2.thread_id=m.thread_id AND m2.role='assistant')
             ), rollup AS (
                 SELECT r.thread_id, r.message_id,
-                       COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.input_tokens + r.output_tokens ELSE 0 END),0) AS subagent_tokens,
-                       COALESCE(SUM(CASE WHEN LOWER(COALESCE(r.status, '')) NOT IN ('error', 'failed') THEN r.cost_usd ELSE 0 END),0.0) AS subagent_cost_usd,
-                       COUNT(*) AS subagent_count,
+                       COALESCE(SUM(CASE WHEN {_failed_usage_sql('r')} THEN r.input_tokens + r.output_tokens ELSE 0 END),0) AS subagent_tokens,
+                       COALESCE(SUM(CASE WHEN {_failed_usage_sql('r')} THEN r.cost_usd ELSE 0 END),0.0) AS subagent_cost_usd,
+                       SUM(CASE WHEN {_failed_usage_sql('r')} THEN 1 ELSE 0 END) AS subagent_count,
                        COALESCE(SUM(CASE WHEN r.status='running' THEN 1 ELSE 0 END),0) AS subagent_running
                 FROM subagent_runs r JOIN latest l
                   ON l.id=r.message_id AND l.thread_id=r.thread_id
                 GROUP BY r.thread_id, r.message_id
             )
             SELECT l.thread_id, l.id AS message_id, l.created_at, l.status,
-                   l.input_tokens, l.output_tokens, l.cost_usd,
+                   l.input_tokens, l.cached_tokens, l.output_tokens, l.reasoning_tokens, l.cost_usd,
                    length(trim(l.content)) > 0 AS has_content,
                    length(trim(l.thinking)) > 0 AS has_thinking,
                    l.stage_metrics_json, l.tool_events_json,
@@ -3131,10 +3273,12 @@ class HubDatabase:
                 tools = []
             if not isinstance(tools, list):
                 tools = []
-            main_tokens = 0 if _is_failed_usage_status(row['status']) else (
-                int(row['input_tokens'] or 0) + int(row['output_tokens'] or 0))
+            main_effective = (not _is_failed_usage_status(row['status']) or _usage_is_effective(
+                row['input_tokens'], row['cached_tokens'], row['output_tokens'],
+                row['reasoning_tokens'], row['cost_usd']))
+            main_tokens = (int(row['input_tokens'] or 0) + int(row['output_tokens'] or 0)) if main_effective else 0
             subagent_tokens = int(row['subagent_tokens'] or 0)
-            main_cost_usd = 0.0 if _is_failed_usage_status(row['status']) else round(float(row['cost_usd'] or 0.0), 6)
+            main_cost_usd = round(float(row['cost_usd'] or 0.0), 6) if main_effective else 0.0
             subagent_cost_usd = round(float(row['subagent_cost_usd'] or 0.0), 6)
             subagent_running = int(row['subagent_running'] or 0)
             running_tool = any(isinstance(tool, dict) and tool.get('status') == 'running' for tool in tools)
@@ -3188,6 +3332,51 @@ class HubDatabase:
                 'r.thread_id=? AND r.status=?',
                 (thread_id, 'running'),
             )
+
+    def list_recent_terminal_subagent_runs(
+        self, *, since: float = 0.0, limit: int = 200, now: float | None = None,
+    ) -> list[dict]:
+        """只读查询最近进入终态的子代理，供副屏回执聚合避免逐会话回表。"""
+        try:
+            since_ts = float(since)
+        except (TypeError, ValueError, OverflowError):
+            since_ts = 0.0
+        try:
+            cap = max(1, min(int(limit), 1000))
+        except (TypeError, ValueError, OverflowError):
+            cap = 200
+        upper = time.time() if now is None else float(now)
+        terminal = ('done', 'completed', 'success', 'succeeded',
+                    'failed', 'error', 'cancelled', 'canceled', 'interrupted')
+        marks = ','.join('?' for _ in terminal)
+        with closing(self._reader()) as conn:
+            rows = conn.execute(
+                f"""SELECT id, thread_id, message_id, parent_run_id, root_run_id, resumed_from_run_id,
+                           task_kind, harness, harness_name, model, round_index, max_rounds,
+                           status, task, tool_count, duration_ms, created_at, updated_at, finished_at,
+                           changed_files_json, last_tool_summary_json
+                    FROM subagent_runs
+                    WHERE status IN ({marks}) AND finished_at >= ? AND finished_at <= ?
+                    ORDER BY finished_at DESC, id LIMIT ?""",
+                (*terminal, since_ts, upper, cap),
+            ).fetchall()
+        out: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                changed_count = len(_json_value(item.pop('changed_files_json', None), []))
+            except Exception:
+                changed_count = 0
+            summary = item.pop('last_tool_summary_json', '') or ''
+            item.update(
+                task_preview=(item.get('task') or '')[:160],
+                changed_files_count=changed_count,
+                last_tool_summary=summary,
+                activity_text=summary,
+                engine=item.get('harness') or item.get('harness_name') or '',
+            )
+            out.append(item)
+        return out
 
     def list_running_subagent_runs_from_message(self, thread_id: str, cutoff_message_id: int) -> list[dict]:
         """查询指定线程从某条消息起仍在运行的子代理。"""
@@ -3251,11 +3440,11 @@ class HubDatabase:
             ).fetchone()
         if not row:
             return None
-        blob_changes = row['_blob_file_changes_json']
+        blob_changes = _decode_blob_text(row['_blob_file_changes_json'])
         if blob_changes is not None and blob_changes not in ('', '[]'):
             changes_json = blob_changes
         else:
-            changes_json = row['file_changes_json'] or '[]'
+            changes_json = _decode_blob_text(row['file_changes_json']) or '[]'
         changes = _json_value(changes_json, [])
         if isinstance(changes, list) and changes:
             from . import subagent_snapshot
@@ -3607,22 +3796,22 @@ class HubDatabase:
                 fresh = self._row_to_thread(row)
             self._remember_msg_thread(user_id, thread_id)
             self._remember_msg_thread(assistant_id, thread_id)
-            self._after_write(thread_id=thread_id, affects_list=True)
+            self._after_write(thread_id=thread_id, affects_list=True, affects_settings=True)
             return user_msg, assistant_msg, fresh
 
     def thread_reported_usage(self, thread_id: str) -> dict:
         with self._lock, self._connect() as conn:
-            row = conn.execute("""SELECT count(*) AS turns, count(CASE WHEN reported THEN 1 END) AS reported_turns,
+            row = conn.execute(f"""SELECT count(*) AS turns, count(CASE WHEN reported THEN 1 END) AS reported_turns,
                     coalesce(sum(CASE WHEN reported THEN input_tokens + output_tokens END), 0) AS reported_tokens
                 FROM (SELECT input_tokens, output_tokens,
                       json_extract(stage_metrics_json, '$.usage_source') = 'reported' AS reported
-                      FROM messages WHERE thread_id=? AND inherited=0 AND role='assistant' AND status!='streaming' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed'))""", (thread_id,)).fetchone()
+                      FROM messages WHERE thread_id=? AND inherited=0 AND role='assistant' AND status!='streaming' AND {_failed_usage_sql()})""", (thread_id,)).fetchone()
             return dict(row)
 
     def compact_turn_counts(self, thread_id: str, cutoff: int) -> tuple[int, int]:
         with self._lock, self._connect() as conn:
-            row = conn.execute("""SELECT count(CASE WHEN id<=? THEN 1 END), count(CASE WHEN id>? THEN 1 END)
-                FROM messages WHERE thread_id=? AND role='assistant' AND status!='streaming' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed')""",
+            row = conn.execute(f"""SELECT count(CASE WHEN id<=? THEN 1 END), count(CASE WHEN id>? THEN 1 END)
+                FROM messages WHERE thread_id=? AND role='assistant' AND status!='streaming' AND {_failed_usage_sql()}""",
                                (cutoff, cutoff, thread_id)).fetchone()
             return row[0], row[1]
 
@@ -3721,11 +3910,16 @@ class HubDatabase:
         with self._lock:
             self._before_write()
             with self._connect() as conn:
+                status_changed = False
                 status_usage_changed = False
                 if 'status' in fields:
                     previous = conn.execute('SELECT status FROM messages WHERE id=?', (msg_id,)).fetchone()
+                    previous_status = previous['status'] if previous else None
+                    status_changed = (
+                        str(previous_status or '').strip().lower()
+                        != str(fields.get('status') or '').strip().lower())
                     status_usage_changed = (
-                        _is_failed_usage_status(previous['status'] if previous else None)
+                        _is_failed_usage_status(previous_status)
                         != _is_failed_usage_status(fields.get('status')))
                 conn.execute(f"UPDATE messages SET {', '.join(sets)} WHERE id = ?", vals)
                 if not read_back:
@@ -3743,15 +3937,19 @@ class HubDatabase:
             if tid:
                 self._remember_msg_thread(msg_id, tid)
             if not read_back:
+                usage_fields_changed = (
+                    status_changed or status_usage_changed
+                    or any(key in fields for key in (*_SUBAGENT_USAGE_FIELDS, 'stage_metrics', 'model')))
                 self._after_write(thread_id=tid, all_threads=tid is None,
-                                  affects_usage=(status_usage_changed or any(key in fields for key in _SUBAGENT_USAGE_FIELDS)),
-                                  usage_mutation=('msg_update', int(msg_id)))
+                                  affects_usage=usage_fields_changed,
+                                  usage_mutation=('msg_update', int(msg_id)) if usage_fields_changed else None)
             elif result is not None:
                 usage_fields = (*_SUBAGENT_USAGE_FIELDS, "stage_metrics", "stage_metrics_json", "status", "engine", "model", "inherited", "exit_id", "role", "created_at")
-                # 流式正文、思考与工具事件刷新不属于新计费，避免持续击穿用量缓存。
+                # 流式正文、思考与工具事件刷新不属于新计费，避免持续击穿用量缓存；
+                # 涉及 token/cost/阶段指标/状态变化时必须立即刷新用量统计。
                 msg_affects_usage = (result.get("role") == "assistant" and (result.get("status") != "streaming" or any(k in fields for k in usage_fields)))
                 self._after_write(thread_id=tid, affects_list=True, affects_usage=msg_affects_usage,
-                                  usage_mutation=('msg_update', int(msg_id)))
+                                  usage_mutation=('msg_update', int(msg_id)) if msg_affects_usage else None)
             else:
                 self._after_write(thread_id=tid, usage_mutation=('msg_update', int(msg_id)))
             return result
@@ -3923,7 +4121,7 @@ class HubDatabase:
                 eng: {
                     'turns': slot['turns'],
                     'tokens': slot['tokens'],
-                    'cost_usd': round(slot['cost_usd'], 4),
+                    'cost_usd': round(slot['cost_usd'], 6),
                 }
                 for eng, slot in state['all_time'].items()
             }
@@ -3943,21 +4141,15 @@ class HubDatabase:
                 {_ACCOUNT_LABEL_SQL} AS account_label,
                 {_ACCOUNT_NAME_SQL} AS account_name,
                 {_ACCOUNT_BILLING_NAME_SQL} AS billing_provider_name,
-                COALESCE(engine, '') AS engine, COALESCE(model, '') AS model,
-                COALESCE(input_tokens, 0) AS input_tokens, COALESCE(cached_tokens, 0) AS cached_tokens,
-                COALESCE(output_tokens, 0) AS output_tokens, COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
-                COALESCE(cost_usd, 0.0) AS cost_usd, created_at"""
+                created_at"""
     _ACCOUNT_RUN_COLUMNS = f"""id, {_ACCOUNT_ID_SQL} AS account_id,
                 {_ACCOUNT_LABEL_SQL} AS account_label,
                 {_ACCOUNT_NAME_SQL} AS account_name,
                 {_ACCOUNT_BILLING_NAME_SQL} AS billing_provider_name,
-                COALESCE(harness, '') AS engine, COALESCE(model, '') AS model,
-                COALESCE(input_tokens, 0) AS input_tokens, COALESCE(cached_tokens, 0) AS cached_tokens,
-                COALESCE(output_tokens, 0) AS output_tokens, COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
-                COALESCE(cost_usd, 0.0) AS cost_usd, created_at"""
+                created_at"""
 
     @staticmethod
-    def _account_record(row):
+    def _account_identity(row):
         account_id = str(row['account_id'] or '') or '__untracked__'
         historical_name = ''
         for field in ('account_label', 'account_name', 'billing_provider_name'):
@@ -3968,18 +4160,59 @@ class HubDatabase:
                     and not re.fullmatch(r'[0-9a-fA-F]{32}', candidate)):
                 historical_name = candidate
                 break
+        return account_id, historical_name
+
+    @classmethod
+    def _account_record(cls, rec, meta_row):
+        """由主统计归一化记录与账号元数据构造账号聚合行，保证口径完全一致。"""
+        account_id, historical_name = cls._account_identity(meta_row)
+        counts = rec['counts']
         return {
             'account_id': account_id,
             'historical_account_name': historical_name,
-            'engine': str(row['engine'] or ''),
-            'model': str(row['model'] or ''),
-            'input_tokens': int(row['input_tokens'] or 0),
-            'cached_tokens': int(row['cached_tokens'] or 0),
-            'output_tokens': int(row['output_tokens'] or 0),
-            'reasoning_tokens': int(row['reasoning_tokens'] or 0),
-            'cost_usd': float(row['cost_usd'] or 0.0),
-            'created_at': row['created_at'],
+            'engine': rec['engine'],
+            'model': rec['model'],
+            'input_tokens': int(counts[0] or 0),
+            'cached_tokens': int(counts[1] or 0),
+            'output_tokens': int(counts[2] or 0),
+            'reasoning_tokens': int(counts[3] or 0),
+            'cost_usd': float(rec['cost'] or 0.0),
+            'created_at': rec['created_at'],
         }
+
+    def _load_account_meta(self, conn, msg_ids=None, run_ids=None):
+        """读取账号归属元数据；全量模式扫描全部符合条件的行，增量模式按主键补查。"""
+        msg_meta: dict[int, Any] = {}
+        run_meta: dict[str, Any] = {}
+        if msg_ids is None:
+            for row in conn.execute(
+                f"SELECT {self._ACCOUNT_MESSAGE_COLUMNS} FROM messages "
+                f"WHERE {_USAGE_MESSAGE_WHERE} ORDER BY id"
+            ):
+                msg_meta[int(row['id'])] = row
+        else:
+            for batch in _id_batches(sorted(msg_ids)):
+                marks = ','.join('?' * len(batch))
+                for row in conn.execute(
+                    f"SELECT {self._ACCOUNT_MESSAGE_COLUMNS} FROM messages "
+                    f"WHERE {_USAGE_MESSAGE_WHERE} AND id IN ({marks}) ORDER BY id", batch
+                ):
+                    msg_meta[int(row['id'])] = row
+        if run_ids is None:
+            for row in conn.execute(
+                f"SELECT {self._ACCOUNT_RUN_COLUMNS} FROM subagent_runs "
+                f"WHERE {_USAGE_RUN_WHERE} ORDER BY rowid"
+            ):
+                run_meta[str(row['id'])] = row
+        else:
+            for batch in _id_batches(sorted(run_ids)):
+                marks = ','.join('?' * len(batch))
+                for row in conn.execute(
+                    f"SELECT {self._ACCOUNT_RUN_COLUMNS} FROM subagent_runs "
+                    f"WHERE {_USAGE_RUN_WHERE} AND id IN ({marks}) ORDER BY rowid", batch
+                ):
+                    run_meta[str(row['id'])] = row
+        return msg_meta, run_meta
 
     def _read_account_usage_signature(self) -> tuple:
         with closing(self._reader()) as conn:
@@ -3988,9 +4221,11 @@ class HubDatabase:
         return (int(m_row[0]), int(m_row[1]), int(r_row[0]), int(r_row[1]))
 
     def _refresh_account_usage_state_locked(self, conn, rev, current_seq, signature):
-        """维护按账号聚合的逐行缓存，仅对新增/变更主键执行一次 json_extract。"""
+        """维护按账号聚合的逐行缓存，复用主统计归一化结果确保过滤与计费口径一致。"""
+        multipliers = _usage_multipliers(conn)
         state = self._account_usage_state
-        full = state is None or state['rev'][0] != rev[0]
+        full = (state is None or state['rev'][0] != rev[0]
+                or state.get('multipliers') != multipliers)
         hints = None
         if not full:
             pending = self._pending_usage_mutations(state['mutation_seq'])
@@ -4013,24 +4248,26 @@ class HubDatabase:
                         run_records = state['run_records']
                         seen_msg: set[int] = set()
                         seen_run: set[str] = set()
-                        for batch in _id_batches(sorted(msg_ids)):
-                            marks = ','.join('?' * len(batch))
-                            for row in conn.execute(
-                                f"SELECT {self._ACCOUNT_MESSAGE_COLUMNS} FROM messages "
-                                f"WHERE role='assistant' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') AND id IN ({marks}) ORDER BY id", batch
-                            ):
-                                mid = int(row['id'])
-                                seen_msg.add(mid)
-                                msg_records[mid] = self._account_record(row)
-                        for batch in _id_batches(sorted(run_ids)):
-                            marks = ','.join('?' * len(batch))
-                            for row in conn.execute(
-                                f"SELECT {self._ACCOUNT_RUN_COLUMNS} FROM subagent_runs "
-                                f"WHERE {_FAILED_USAGE_SQL} AND id IN ({marks}) ORDER BY rowid", batch
-                            ):
-                                rid = str(row['id'])
+                        fetched = _usage_rows_by_keys(conn, sorted(msg_ids), sorted(run_ids))
+                        msg_meta, run_meta = self._load_account_meta(conn, msg_ids, run_ids)
+                        for row in fetched:
+                            rec = _usage_record(row, multipliers)
+                            if row['is_subagent']:
+                                rid = str(row['run_id'])
                                 seen_run.add(rid)
-                                run_records[rid] = self._account_record(row)
+                                meta = run_meta.get(rid)
+                                if rec is None or meta is None:
+                                    run_records.pop(rid, None)
+                                else:
+                                    run_records[rid] = self._account_record(rec, meta)
+                            else:
+                                mid = int(row['msg_id'])
+                                seen_msg.add(mid)
+                                meta = msg_meta.get(mid)
+                                if rec is None or meta is None:
+                                    msg_records.pop(mid, None)
+                                else:
+                                    msg_records[mid] = self._account_record(rec, meta)
                         for mid in msg_ids:
                             if mid not in seen_msg:
                                 msg_records.pop(mid, None)
@@ -4041,6 +4278,7 @@ class HubDatabase:
                         state['rev'] = rev
                         state['mutation_seq'] = current_seq
                         state['signature'] = signature
+                        state['multipliers'] = dict(multipliers)
                         if changed:
                             self._account_usage_result_cache.clear()
                         return
@@ -4048,27 +4286,39 @@ class HubDatabase:
                     state['rev'] = rev
                     state['mutation_seq'] = current_seq
                     state['signature'] = signature
+                    state['multipliers'] = dict(multipliers)
                     return
         if not full and state is not None:
             state['rev'] = rev
             state['mutation_seq'] = current_seq
             state['signature'] = signature
+            state['multipliers'] = dict(multipliers)
             return
         msg_records: dict[int, dict[str, Any]] = {}
         run_records: dict[str, dict[str, Any]] = {}
-        for row in conn.execute(
-            f"SELECT {self._ACCOUNT_MESSAGE_COLUMNS} FROM messages "
-            "WHERE role='assistant' AND LOWER(COALESCE(status, '')) NOT IN ('error', 'failed') ORDER BY id"
-        ):
-            msg_records[int(row['id'])] = self._account_record(row)
-        for row in conn.execute(
-            f"SELECT {self._ACCOUNT_RUN_COLUMNS} FROM subagent_runs WHERE {_FAILED_USAGE_SQL} ORDER BY rowid"
-        ):
-            run_records[str(row['id'])] = self._account_record(row)
+        msg_meta, run_meta = self._load_account_meta(conn)
+        # 复用主统计归一化行缓存，避免重复全表扫描与重复解析阶段指标。
+        usage_state = self._usage_rows_state
+        with self._revision_lock:
+            usage_seq = self._usage_mutation_seq
+        if (usage_state is None or usage_state['rev'] != rev
+                or usage_state['mutation_seq'] != usage_seq
+                or usage_state.get('multipliers') != multipliers):
+            self._refresh_usage_rows_state_locked(conn, rev)
+            usage_state = self._usage_rows_state
+        for mid, rec in usage_state['msg_records'].items():
+            meta = msg_meta.get(mid)
+            if meta is not None:
+                msg_records[mid] = self._account_record(rec, meta)
+        for rid, rec in usage_state['run_records'].items():
+            meta = run_meta.get(rid)
+            if meta is not None:
+                run_records[rid] = self._account_record(rec, meta)
         self._account_usage_state = {
             'rev': rev,
             'mutation_seq': current_seq,
             'signature': signature,
+            'multipliers': dict(multipliers),
             'msg_records': msg_records,
             'run_records': run_records,
         }
@@ -4224,6 +4474,8 @@ class HubDatabase:
         with self._revision_lock:
             cached = self._usage_cache.get((days, day))
             if cached and cached[0] == rev and cached[1] > now:
+                # 缓存命中直接返回原引用，保障热路径零拷贝性能；
+                # 调用方（如 http_routes）必须自行避免原地修改嵌套结构。
                 return cached[2]
         result = self._read_usage(days, rev)
         result["by_account"] = self.query_account_model_usage(days)
@@ -4288,7 +4540,12 @@ class HubDatabase:
             cached = self._account_usage_result_cache.get(cache_key)
             if cached is not None and cached[0] == signature:
                 return self._clone_account_usage_rows(cached[1])
-            cutoff = time.time() - days * 86400.0 if days > 0 else None
+            cutoff = None
+            if days > 0:
+                # 与主统计一致，按应用时区自然日零点计算起始时间，而非滚动 24h 窗口。
+                today_start = datetime.datetime.now(_app_tz()).replace(
+                    hour=0, minute=0, second=0, microsecond=0)
+                cutoff = (today_start - datetime.timedelta(days=days - 1)).timestamp()
             result = self._aggregate_account_usage(state, cutoff)
             self._account_usage_result_cache = {
                 key: val for key, val in self._account_usage_result_cache.items() if key[1] == day
@@ -4386,6 +4643,9 @@ class HubDatabase:
                     if target['since'] is None:
                         out['total_budget_cost_usd'] = out['total_cost_usd']
                         out['total_budget_tokens'] = out['total_tokens']
+                    out['today_cost_usd'] = round(out['today_cost_usd'], 6)
+                    out['total_cost_usd'] = round(out['total_cost_usd'], 6)
+                    out['total_budget_cost_usd'] = round(out['total_budget_cost_usd'], 6)
             with self._revision_lock:
                 self._sync_external_locked()
                 if rev == (self._external_usage_rev, self._usage_rev):
@@ -4574,7 +4834,7 @@ class HubDatabase:
                 mb["cost_known"] = True
 
         for dk, day in daily_map.items():
-            day["cost_usd"] = round(day["cost_usd"], 5)
+            day["cost_usd"] = round(day["cost_usd"], 6)
             # 当天缓存命中率；无输入 token 时记为 0.0。
             day["cache_hit_pct"] = (
                 round(day["cached_tokens"] * 100.0 / max(1, day["input_tokens"]), 1)
@@ -4583,7 +4843,7 @@ class HubDatabase:
             )
             day_engines = []
             for d_eng in daily_by_engine[dk].values():
-                d_eng["cost_usd"] = round(d_eng["cost_usd"], 4)
+                d_eng["cost_usd"] = round(d_eng["cost_usd"], 6)
                 d_eng["avg_ms"] = int(d_eng.pop("_sum_ms") / max(1, d_eng["turns"]))
                 d_eng["share_pct"] = (
                     round(d_eng["tokens"] * 100.0 / day["tokens"], 1) if day["tokens"] > 0 else 0.0
@@ -4591,21 +4851,25 @@ class HubDatabase:
                 day_engines.append(d_eng)
             day_engines.sort(key=lambda x: x["tokens"], reverse=True)
             day["by_engine"] = day_engines
+            for d_mdl in daily_by_model[dk].values():
+                d_mdl["cost_usd"] = round(d_mdl["cost_usd"], 6)
             day["by_model"] = sorted(
                 daily_by_model[dk].values(), key=lambda x: x["tokens"], reverse=True
             )
         engine_list = []
         for eb in by_engine.values():
-            eb["cost_usd"] = round(eb["cost_usd"], 4)
-            eb["today_cost_usd"] = round(eb["today_cost_usd"], 4)
+            eb["cost_usd"] = round(eb["cost_usd"], 6)
+            eb["today_cost_usd"] = round(eb["today_cost_usd"], 6)
             eb["avg_ms"] = int(eb.pop("_sum_ms") / max(1, eb["turns"]))
             eb["share_pct"] = round((eb["tokens"] * 100.0 / totals["total_tokens"]), 1) if totals["total_tokens"] > 0 else 0.0
             engine_list.append(eb)
         engine_list.sort(key=lambda x: x["tokens"], reverse=True)
 
+        for mb in by_model_map.values():
+            mb["cost_usd"] = round(mb["cost_usd"], 6)
         model_list = sorted(by_model_map.values(), key=lambda x: x["tokens"], reverse=True)
 
-        totals["cost_usd"] = round(totals["cost_usd"], 4)
+        totals["cost_usd"] = round(totals["cost_usd"], 6)
         totals["cache_hit_pct"] = (
             round(totals["cached_tokens"] * 100.0 / max(1, totals["input_tokens"]), 1)
             if totals["input_tokens"] > 0
@@ -4768,18 +5032,44 @@ class HubDatabase:
             self._after_write(affects_list=True)
 
     def reported_windows(self):
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             return conn.execute('SELECT engine, model, tokens FROM reported_context_windows').fetchall()
 
+    def _settings_cache_stamp(self) -> tuple[int, int]:
+        """读取配置缓存失效戳：本地写版本号与跨进程 data_version 组合。"""
+        with self._revision_lock:
+            dv = self._observer_data_version_locked()
+        with self._settings_cache_lock:
+            return (self._settings_rev, dv)
+
     def get_setting(self, key: str, default: Any = None) -> Any:
+        stamp = self._settings_cache_stamp()
+        with self._settings_cache_lock:
+            cached = self._settings_cache.get(key)
+            if cached is not None and cached[0] == stamp:
+                value = cached[1]
+                if value is _MISSING:
+                    return copy.deepcopy(default)
+                return copy.deepcopy(value)
         with closing(self._reader()) as conn:
             row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
-            if not row:
-                return default
+        if not row:
+            value = _MISSING
+        else:
             try:
-                return json.loads(row["value_json"])
+                value = json.loads(row["value_json"])
             except Exception:
-                return default
+                value = _MISSING
+        # 回填前重新取戳校验，避免读取期间的并发写入被旧值覆盖；锁序保持 revision -> settings。
+        current_stamp = self._settings_cache_stamp()
+        with self._settings_cache_lock:
+            if current_stamp == stamp and self._settings_rev == stamp[0]:
+                if len(self._settings_cache) >= 2048 and key not in self._settings_cache:
+                    self._settings_cache.pop(next(iter(self._settings_cache)))
+                self._settings_cache[key] = (stamp, value)
+        if value is _MISSING:
+            return copy.deepcopy(default)
+        return copy.deepcopy(value)
 
     def get_setting_with_meta(self, key: str, default: Any = None) -> tuple[Any, float]:
         """返回设置值及更新时间；缺失或损坏时回退 default 与 0。"""
@@ -4815,7 +5105,7 @@ class HubDatabase:
                     'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at',
                     (key, json.dumps(value, ensure_ascii=False), now),
                 )
-            self._after_write(affects_ui_prefs=key == 'ui_prefs')
+            self._after_write(affects_ui_prefs=key == 'ui_prefs', affects_settings=True)
             return value, now
 
     def acquire_setting_lease_atomic(
@@ -4857,7 +5147,7 @@ class HubDatabase:
                         'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at',
                         (key, json.dumps(lease, ensure_ascii=False), now),
                     )
-            self._after_write()
+            self._after_write(affects_settings=True)
             return acquired, lease
 
     def release_setting_lease_atomic(self, key: str, instance_id: str) -> bool:
@@ -4882,7 +5172,7 @@ class HubDatabase:
                         (key, '{}', now),
                     )
             if released:
-                self._after_write()
+                self._after_write(affects_settings=True)
             return released
 
     def set_setting(self, key: str, value: Any) -> None:
@@ -4901,8 +5191,9 @@ class HubDatabase:
                 with self._revision_lock:
                     self._auth_rev += 1
             self._after_write(
-                affects_usage=key in ('custom_providers', 'openai_official_config'),
+                affects_usage=key in ('custom_providers', 'openai_official_config', 'model_metadata_overrides'),
                 affects_ui_prefs=key == 'ui_prefs',
+                affects_settings=True,
             )
 
     def mutate_settings_json(self, keys, mutator):
@@ -4938,7 +5229,7 @@ class HubDatabase:
                         'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at',
                         (key, json.dumps(values.get(key), ensure_ascii=False), now),
                     )
-            self._after_write(affects_ui_prefs='ui_prefs' in key_set)
+            self._after_write(affects_ui_prefs='ui_prefs' in key_set, affects_settings=True)
         return result
 
     def set_auth_if_absent(self, username: str, pass_hash: str) -> bool:
@@ -4983,7 +5274,7 @@ class HubDatabase:
             if created:
                 with self._revision_lock:
                     self._auth_rev += 1
-                self._after_write()
+                self._after_write(affects_settings=True)
             return created
 
     @staticmethod
@@ -5598,7 +5889,7 @@ class HubDatabase:
             cap = int(limit)
         except (TypeError, ValueError):
             cap = 200
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute(sql, params).fetchall()
         out: list[dict[str, Any]] = []
         wid_filter = str(watch_thread_id or '').strip()
@@ -6440,7 +6731,7 @@ class HubDatabase:
 
     def get_action_approval(self, ref: str) -> dict[str, Any] | None:
         """按完整 id 或不区分大小写的 short_code 查询单条审批。"""
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             aid = self._resolve_action_approval_id(conn, str(ref or ''))
             if aid is None:
                 return None
@@ -6475,7 +6766,7 @@ class HubDatabase:
             cap = int(limit)
         except (TypeError, ValueError):
             cap = 200
-        with self._lock, self._connect() as conn:
+        with closing(self._reader()) as conn:
             rows = conn.execute(sql, params).fetchall()
         out = [self._row_to_action_approval(r) for r in rows]
         return out if cap <= 0 else out[:cap]

@@ -25,7 +25,7 @@ async function main() {
   const pushCode = [
     section(settings, '  const pushEventOptions = [', '  let pushActionNotice='),
     '  let pushActionNotice = {text:"",isError:false};',
-    section(settings, '  function renderPushSettingsBlock(){', '  let pushRefreshSeq='),
+    section(settings, '  function pushEventScopeSummary(', '  let pushRefreshSeq='),
     section(threads, '  async function savePushSettings(patch) {', '  // 发送测试推送'),
   ].join('\n');
   const pushCalls = [];
@@ -79,6 +79,7 @@ async function main() {
     state: {
       threads: [{ id: threadId, im_source: source }], activeThreadId: threadId,
       activeThread: { id: threadId, im_source: source }, compactingThreads: new Set(),
+      liveProgress: new Map(),
     },
     detailCache: new Map([['/api/threads/' + encodeURIComponent(threadId), { thread: { id: threadId, im_source: source } }]]),
     $: id => id === 'activeThreadTitle' ? label : nodes.get(id) || null,
@@ -93,6 +94,11 @@ async function main() {
     isUnsuccessful: () => false, positive: value => Number(value) > 0,
     snoozePillHtml: () => '', wrSidebarBadgeHtml: () => '',
     runningOnly: false, runningViewOrder: new Map(), fmtDuration: () => '', fmtFullTime: () => '',
+    effectiveTurnOutcome: () => ({ isAwaitingInput: false, isEffectiveDone: false, isInterrupted: false, isFailed: false }),
+    isInterruptedInboxThread: () => false, liveWidthHolds: new Map(),
+    runTitle: () => '', runText: () => '', rowTime: () => '',
+    renderLiveTokenRowHtml: () => '', formatLiveTokenTitle: () => '',
+    formatInlineTokenTitle: () => '', fmtTokens: value => String(value),
   };
   vm.createContext(threadContext);
   const threadCode = section(threads, '  const threadImChannelMeta = {', '  function applyUpdatedThreadTitle(')
@@ -143,7 +149,7 @@ async function main() {
   const stopPolling = /typeof stopImStatusPolling\s*===\s*'function'\)\s*stopImStatusPolling\(\)/;
   const closeButtonPath = section(events, "    $('sheetCloseBtn').addEventListener('click'", "    $('sheetOverlay').addEventListener('click'");
   const overlayClosePath = section(events, "    $('sheetOverlay').addEventListener('click'", "    const ta = $('promptInput')");
-  const escapeClosePath = section(events, "    document.addEventListener('keydown', event => {\n      // 设置页存在未保存修改时由离开确认接管关闭流程", "    document.addEventListener('click'");
+  const escapeClosePath = section(events, "    document.addEventListener('keydown', event => {\n      // 手机端用量详情抽屉优先响应 ESC", "    document.addEventListener('click'");
   assert.match(closeButtonPath, stopPolling, 'settings drawer close button stops IM status polling');
   assert.match(overlayClosePath, stopPolling, 'settings drawer overlay close stops IM status polling');
   assert.match(escapeClosePath, stopPolling, 'Escape close path stops IM status polling');

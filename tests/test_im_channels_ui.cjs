@@ -115,6 +115,9 @@ function createHarness(initial) {
   };
   const state = {
     engines: Object.values(engineSpec),
+    selectedEngine: 'claude',
+    selectedModel: 'sonnet',
+    permissionMode: 'delegate',
     workspaces: [{ path: '/work/a', name: '工作区 A' }, { path: '/work/b', name: '工作区 B' }],
     engineAccounts: { claude: { items: [{ id: 'acc-a', label: '账号 A' }, { id: 'acc-b', label: '账号 B' }] }, codex: { items: [{ id: 'acc-a', label: '账号 A' }] } },
   };
@@ -471,32 +474,107 @@ test('飞书区域草稿在静默刷新后同步按钮选中态', async () => {
   assert.equal(form.buttons.find(button => button.dataset.imDomain === 'feishu').attributes['aria-pressed'], 'false');
 });
 
-test('多实例与旧 channels 响应均通过配置接口保存全局默认', async () => {
-  const multi = createHarness(multiConfig());
-  await multi.test.loadImChannelsData(true);
-  let form = multi.block.querySelector('form[data-im-form="defaults"]');
-  multi.setField('defaults', 'engine', 'codex');
-  multi.setField('defaults', 'permission_mode', 'delegate');
-  assert.equal(await multi.test.handleImChannelsSubmit(form), true);
-  let request = multi.calls.find(call => call.url === '/api/im/config' && call.method === 'POST');
-  assert.ok(request, JSON.stringify(multi.calls));
-  assert.deepEqual(request.body, { defaults: { engine: 'codex', permission_mode: 'delegate' } });
-  assert.equal(multi.config.defaults.permission_mode, 'delegate');
-  assert.equal(multi.calls.some(call => call.url === '/api/im/instances/defaults'), false);
-
-  const legacy = createHarness({ ok: true, defaults: { engine: 'auto', permission_mode: 'auto' }, channels: {
+test('界面文案去引擎化、移除重复全局默认区且页签不裸露 auto', async () => {
+  const h = createHarness(multiConfig());
+  await h.test.loadImChannelsData(true);
+  const html = h.block.innerHTML;
+  assert.doesNotMatch(html, /引擎/);
+  assert.doesNotMatch(html, /im-defaults-form/);
+  assert.doesNotMatch(html, /全局默认对话路由/);
+  assert.doesNotMatch(html, /auto ·/);
+  assert.match(html, /默认跟随网页当前模型与执行模式/);
+  const tags = [...html.matchAll(/<span class="im-route-tag">([^<]*)<\/span>/g)].map(item => item[1]);
+  assert.ok(tags.length >= 4);
+  for (const tag of tags) assert.doesNotMatch(tag, /auto/i);
+  assert.ok(tags.includes('跟随网页设置'));
+  assert.ok(tags.includes('Claude · Sonnet · 读写执行'));
+  assert.equal(h.test.hasUnsavedImChanges(), false, '移除全局默认表单后不应误报脏状态');
+  // 旧版仅含 channels 的响应仍可渲染并保持跟随态。
+  const legacy = createHarness({ ok: true, defaults: { engine: 'auto', permission_mode: 'plan' }, channels: {
     wechat: { enabled: false, allow_users: [], runtime: {} },
     feishu: { enabled: false, allow_users: [], runtime: {} },
     telegram: { enabled: false, allow_users: [], runtime: {} },
   } });
   await legacy.test.loadImChannelsData(true);
-  form = legacy.block.querySelector('form[data-im-form="defaults"]');
-  legacy.setField('defaults', 'permission_mode', 'plan');
-  assert.equal(await legacy.test.handleImChannelsSubmit(form), true);
-  request = legacy.calls.find(call => call.url === '/api/im/config' && call.method === 'POST');
-  assert.ok(request, JSON.stringify(legacy.calls));
-  assert.deepEqual(request.body, { defaults: { permission_mode: 'plan' } });
-  assert.equal(legacy.config.defaults.permission_mode, 'plan');
+  assert.doesNotMatch(legacy.block.innerHTML, /引擎/);
+  assert.doesNotMatch(legacy.block.innerHTML, /全局默认对话路由/);
+  assert.match(legacy.block.innerHTML, /data-im-route-body hidden/);
+});
+
+test('路由区默认折叠跟随网页设置，已单独指定实例自动展开', async () => {
+  const h = createHarness(multiConfig());
+  await h.test.loadImChannelsData(true);
+  // 当前实例 wx-work 已单独指定，应自动展开并显示可读摘要。
+  let html = h.block.innerHTML;
+  assert.match(html, /class="im-route-body" data-im-route-body>/);
+  assert.match(html, /Claude · Sonnet · 读写执行/);
+  assert.match(html, /模型与执行模式/);
+  assert.match(html, /单独指定模型与模式/);
+  assert.match(html, /data-im-action="toggle-custom-route"/);
+  // tg-1 未单独指定，路由区默认折叠并显示跟随网页当前设置。
+  await h.click({ imTab: 'tg-1' });
+  html = h.block.innerHTML;
+  assert.match(html, /class="im-route-body" data-im-route-body hidden/);
+  assert.match(html, /跟随网页当前设置（当前：Claude · Sonnet · 主审子做）/);
+  assert.match(html, /aria-checked="false" aria-label="单独指定模型与模式" data-im-action="toggle-custom-route"/);
+  // 选择跟随网页服务时，模型下拉框回退读取网页当前已选服务的模型列表。
+  const tgForm = h.block.querySelector('form[data-im-form="tg-1"]');
+  assert.equal(tgForm.elements.route_engine.value, 'auto');
+  assert.match(tgForm.elements.route_engine.innerHTML, /跟随网页当前服务/);
+  assert.match(tgForm.elements.route_model.innerHTML, /Sonnet/);
+  assert.match(tgForm.elements.route_model.innerHTML, /默认模型/);
+  assert.match(tgForm.elements.route_permission_mode.innerHTML, /主审子做/);
+  assert.match(tgForm.elements.route_permission_mode.innerHTML, /读写执行/);
+  assert.match(tgForm.elements.route_permission_mode.innerHTML, /只读规划/);
+  assert.doesNotMatch(tgForm.elements.route_permission_mode.innerHTML, /delegate ·|auto ·|plan ·/);
+  // wx-life 配置独立路由，自动展开。
+  await h.click({ imTab: 'wx-life' });
+  html = h.block.innerHTML;
+  assert.match(html, /class="im-route-body" data-im-route-body>/);
+  assert.match(html, /Codex · GPT · 只读规划/);
+  assert.match(html, /<span class="im-route-tag">Codex · GPT · 只读规划<\/span>/);
+});
+
+test('单独指定开关通过真实事件委托展开收起，关闭后保存恢复跟随态', async () => {
+  const h = createHarness(multiConfig());
+  await h.test.loadImChannelsData(true);
+  await h.click({ imTab: 'wx-life' });
+  assert.match(h.block.innerHTML, /class="im-route-body" data-im-route-body>/);
+  await h.clickViaDelegation({ imAction: 'toggle-custom-route' });
+  assert.match(h.block.innerHTML, /class="im-route-body" data-im-route-body hidden/);
+  assert.match(h.block.innerHTML, /aria-checked="false" aria-label="单独指定模型与模式" data-im-action="toggle-custom-route"/);
+  let form = h.block.querySelector('form[data-im-form="wx-life"]');
+  assert.equal(form.elements.route_engine.value, 'auto');
+  assert.equal(form.elements.route_model.value, '');
+  assert.equal(form.elements.route_model_custom.value, '');
+  assert.equal(form.elements.route_effort.value, '');
+  assert.equal(form.elements.route_permission_mode.value, 'auto');
+  assert.equal(form.elements.route_workspace_dir.value, '');
+  assert.equal(form.elements.route_account_mode.value, 'auto');
+  assert.equal(form.elements.route_account.value, '');
+  assert.equal(h.test.imDirtyFields.has('wx-life:route_model_custom'), false);
+  assert.equal(h.test.imDirtyFields.has('wx-life:route_engine'), true);
+  assert.equal(h.test.hasUnsavedImChanges(), true);
+  assert.equal(await h.test.handleImChannelsSubmit(form), true);
+  const request = h.calls.filter(call => call.method === 'PATCH').at(-1);
+  assert.deepEqual(request.body.route_defaults, {
+    engine: 'auto', model: '', effort: '', permission_mode: 'auto',
+    workspace_dir: '', account_mode: 'auto', account: '',
+  });
+  const saved = h.config.instances.find(item => item.id === 'wx-life').route_defaults;
+  assert.equal(saved.engine, 'auto');
+  assert.equal(saved.permission_mode, 'auto');
+  assert.equal(saved.account_mode, 'auto');
+  assert.equal(saved.model, '');
+  assert.match(h.block.innerHTML, /class="im-route-body" data-im-route-body hidden/);
+  assert.match(h.block.innerHTML, /跟随网页当前设置/);
+  // 默认折叠的实例可以点开，再点一次收起。
+  await h.click({ imTab: 'tg-1' });
+  await h.clickViaDelegation({ imAction: 'toggle-custom-route' });
+  assert.match(h.block.innerHTML, /class="im-route-body" data-im-route-body>/);
+  assert.match(h.block.innerHTML, /aria-checked="true" aria-label="单独指定模型与模式" data-im-action="toggle-custom-route"/);
+  await h.clickViaDelegation({ imAction: 'toggle-custom-route' });
+  assert.match(h.block.innerHTML, /class="im-route-body" data-im-route-body hidden/);
 });
 
 test('两个实例手工模型草稿批量保存时互不串写', async () => {

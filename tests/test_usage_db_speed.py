@@ -91,17 +91,36 @@ def test_unrelated_external_writes_keep_usage_revision_and_cache(tmp_path, monke
         assert db.usage_revision() == rev0
         assert db.query_usage_analytics(7) is first
 
-        # 运行中的子代理持续写入 token 也不得击穿用量缓存
+        # 0 Token 的运行中子代理不刷水位线；一旦写入有效实时 Token 则立即刷新并计入统计。
         _exec(db, "UPDATE subagent_runs SET input_tokens=?, reasoning_tokens=?, updated_at=? "
                   "WHERE id='run-unrelated'", (100, 500, now + 3))
-        assert db.usage_revision() == rev0
-        assert db.query_usage_analytics(7) is first
+        assert db.usage_revision() != rev0
+        live = db.query_usage_analytics(7)
+        assert calls[0] == 2
+        assert live is not first
+        assert live['totals']['turns'] == 1
+        assert live['totals']['total_tokens'] == 100
 
-        # 一旦转为终态，水位立即变化并触发重新统计
+        # 流式消息实时写入有效 Token 同样立即刷新水位线并计入统计。
+        rev1 = db.usage_revision()
+        _exec(db, "UPDATE messages SET input_tokens=?, output_tokens=? WHERE id=?",
+              (50, 10, mid))
+        assert db.usage_revision() != rev1
+        live2 = db.query_usage_analytics(7)
+        assert calls[0] == 3
+        assert live2 is not live
+        assert live2['totals']['turns'] == 2
+        assert live2['totals']['total_tokens'] == 160
+
+        # 转为终态后 finished_at 变化仍会刷新水位线，统计值保持不变。
+        rev2 = db.usage_revision()
         _exec(db, "UPDATE subagent_runs SET status='done', finished_at=? WHERE id='run-unrelated'",
               (now + 4,))
-        assert db.usage_revision() != rev0
-        assert calls[0] == 1, '无关表与运行中子代理写入不应触发重新统计'
+        assert db.usage_revision() != rev2
+        live3 = db.query_usage_analytics(7)
+        assert calls[0] == 4
+        assert live3['totals']['turns'] == 2
+        assert live3['totals']['total_tokens'] == 160
     finally:
         db.close()
 

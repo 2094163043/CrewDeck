@@ -237,11 +237,11 @@ function initWaitRelay() {
 .wr-wait-feedback[hidden]{display:none!important}
 /* ===== 通用按钮：触控高度不低于 40px，按压回弹走 transform 纯 GPU ===== */
 .wr-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;max-width:100%;padding:8px 13px;border:1px solid var(--line);border-radius:9px;background:var(--surface-soft);color:var(--ink-2);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:transform .12s ease}
-.wr-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}}
 .wr-btn:active:not(:disabled){transform:scale(.97)}
 .wr-btn:disabled{cursor:not-allowed;opacity:.55}
 .wr-btn-primary{border-color:var(--accent);background:var(--accent);color:var(--surface)}
-.wr-btn-primary:hover:not(:disabled){border-color:var(--accent);color:var(--surface)}
+@media (hover: hover) and (pointer: fine){.wr-btn-primary:hover:not(:disabled){border-color:var(--accent);color:var(--surface)}}
 /* ===== 配置弹窗：桌面居中对话框，≤768px 切底部抽屉（Bottom Sheet） ===== */
 .wr-modal-mask{position:fixed;inset:0;z-index:99992;display:flex;align-items:center;justify-content:center;padding:20px;background:color-mix(in srgb,var(--ink) 46%,transparent);animation:wr-mask-in .18s ease-out both}
 /* 暗色主题使用深色底变量压暗遮罩，避免浅色 --ink 造成泛白雾感。 */
@@ -253,14 +253,14 @@ function initWaitRelay() {
 .wr-modal-title{min-width:0;margin:0;font-size:14.5px;font-weight:650;line-height:1.4;overflow-wrap:anywhere}
 .wr-modal-sub{min-width:0;margin:3px 0 0;font-size:11.5px;color:var(--ink-3);line-height:1.5;overflow-wrap:anywhere}
 .wr-modal-close{flex:none;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin:-6px -8px -6px 0;border:0;border-radius:9px;background:transparent;color:var(--ink-3);font-family:inherit;font-size:15px;line-height:1;cursor:pointer;transition:transform .12s ease}
-.wr-modal-close:hover{background:var(--surface-soft);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-modal-close:hover{background:var(--surface-soft);color:var(--ink)}}
 .wr-modal-close:active{transform:scale(.92)}
 .wr-modal-body{flex:1 1 auto;min-height:0;max-width:100%;padding:12px 16px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
 .wr-field{margin:0 0 14px;min-width:0;max-width:100%}
 .wr-field-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;margin:0 0 7px}
 .wr-field-head>.wr-field-label{flex:0 1 auto;min-width:0;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wr-quick-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:30px;max-width:64%;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-2);font-family:inherit;font-size:11px;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;transition:transform .12s ease}
-.wr-quick-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-quick-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}}
 .wr-quick-btn:active:not(:disabled){transform:scale(.97)}
 .wr-quick-btn.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 .wr-quick-btn:disabled{cursor:not-allowed;opacity:.55}
@@ -272,14 +272,14 @@ function initWaitRelay() {
 .wr-filter::placeholder{color:var(--ink-3);opacity:1}
 .wr-filter:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .wr-search-clear{flex:none;display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-3);font-family:inherit;font-size:14px;line-height:1;cursor:pointer;transition:transform .12s ease}
-.wr-search-clear:hover{color:var(--ink);border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-search-clear:hover{color:var(--ink);border-color:var(--line-strong)}}
 .wr-search-clear:active{transform:scale(.9)}
 .wr-search-clear[hidden]{display:none}
 /* 前置候选：双行卡片（第一行 选中图标+标题+状态/耗时胶囊，第二行 工作摘要） */
 .wr-cands{display:flex;flex-direction:column;gap:8px;max-width:100%;max-height:230px;overflow-y:auto;overflow-x:hidden;padding:1px}
-.wr-cand{display:flex;align-items:flex-start;gap:9px;width:100%;min-width:0;padding:9px 11px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;line-height:1.35;text-align:left;cursor:pointer;transition:transform .12s ease}
-.wr-cand:hover:not(:disabled){border-color:var(--line-strong);background:var(--surface-soft)}
-.wr-cand:active:not(:disabled){transform:scale(.985)}
+.wr-cand{display:flex;align-items:flex-start;gap:9px;width:100%;min-width:0;padding:9px 11px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;line-height:1.35;text-align:left;cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
+@media (hover: hover) and (pointer: fine){.wr-cand:hover:not(:disabled){border-color:var(--line-strong);background:var(--surface-soft)}}
+.wr-cand:active:not(:disabled){background:color-mix(in srgb,var(--accent) 7%,var(--surface-soft));border-color:color-mix(in srgb,var(--accent) 22%,var(--line))}
 .wr-cand.is-selected{border-color:var(--accent);background:var(--accent-soft)}
 .wr-cand:disabled{cursor:default;opacity:.72}
 .wr-cand.is-locked{border-style:dashed}
@@ -307,7 +307,7 @@ function initWaitRelay() {
 /* 接力附件：沿用主输入框 soft-btn 芯片视觉，支持自然换行与图片缩略图。 */
 .wr-att-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin:7px 0 0}
 .wr-att-add{min-height:36px;padding:6px 11px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12px;font-weight:600;line-height:1.3;cursor:pointer}
-.wr-att-add:hover{border-color:var(--line-strong);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-att-add:hover{border-color:var(--line-strong);color:var(--ink)}}
 .wr-att-hint{min-width:0;color:var(--ink-3);font-size:11px;line-height:1.5}
 .wr-att-input{display:none}
 .wr-att-list{display:flex;flex-wrap:wrap;gap:6px;min-width:0;margin:7px 0 0}
@@ -318,13 +318,13 @@ function initWaitRelay() {
 .wr-att-ico svg{width:14px;height:14px;display:block}
 .wr-att-name{display:block;min-width:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wr-att-remove{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink-3);font-family:inherit;font-size:16px;line-height:1;cursor:pointer}
-.wr-att-remove:hover{background:var(--surface);color:var(--err)}
+@media (hover: hover) and (pointer: fine){.wr-att-remove:hover{background:var(--surface);color:var(--err)}}
 .wr-field.is-dragover .wr-prompt,.wr-field.is-dragover .wr-att-list{border-color:var(--accent);background:var(--accent-soft)}
 @media (max-width:480px){.wr-att-name{max-width:52vw}.wr-att-hint{flex-basis:100%}}
 @media (pointer:coarse){.wr-att-add,.wr-att-remove{min-height:44px}.wr-att-remove{width:36px}}
 .wr-seg{display:flex;flex-wrap:wrap;gap:8px;min-width:0}
 .wr-seg-btn{display:inline-flex;align-items:center;gap:6px;min-height:40px;max-width:100%;padding:7px 12px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;cursor:pointer;white-space:nowrap;transition:transform .12s ease}
-.wr-seg-btn:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-seg-btn:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-seg-btn:active:not(:disabled){transform:scale(.97)}
 .wr-seg-btn.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 /* 执行模式固定三等分：桌面与 320px 窄屏均保持单行，说明文字自然换行。 */
@@ -350,7 +350,7 @@ function initWaitRelay() {
 .wr-modal button:focus-visible,.wr-filter:focus-visible,.wr-prompt:focus-visible,.wr-num:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 /* ===== 执行模型：紧凑摘要 + 纯自定义展开面板（仅 transform/opacity 过渡） ===== */
 .wr-model-trigger{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:8px 11px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;line-height:1.4;text-align:left;cursor:pointer;transition:transform .12s ease}
-.wr-model-trigger:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-model-trigger:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-model-trigger:active:not(:disabled){transform:scale(.985)}
 .wr-model-trigger-main{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wr-model-trigger-state{flex:none;color:var(--ink-3);font-size:10.5px;font-weight:500}
@@ -366,14 +366,14 @@ function initWaitRelay() {
 .wr-model-sub-label:first-child{margin-top:0}
 .wr-model-engines,.wr-model-efforts,.wr-model-accounts{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
 .wr-model-pill{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:40px;max-width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:11.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:transform .12s ease}
-.wr-model-pill:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-model-pill:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-model-pill:active:not(:disabled){transform:scale(.97)}
 .wr-model-pill.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 .wr-model-pill.is-unlogged{opacity:.62}
 .wr-model-pill:disabled{cursor:not-allowed;opacity:.55}
 .wr-model-list{display:flex;flex-direction:column;gap:5px;max-height:238px;overflow-y:auto;overflow-x:hidden;padding:1px}
 .wr-model-option{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12px;line-height:1.4;text-align:left;cursor:pointer;transition:transform .12s ease}
-.wr-model-option:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-model-option:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-model-option:active:not(:disabled){transform:scale(.99)}
 .wr-model-option.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 .wr-model-option-name{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -406,7 +406,7 @@ function initWaitRelay() {
   .wr-modal-body{padding:10px 14px}
   .wr-modal-foot{padding:10px 14px;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
   .wr-modal-foot .wr-btn{flex:1 1 auto;min-width:0}
-  .wr-filter,.wr-prompt,.wr-num{font-size:16px}
+  .wr-filter,.wr-prompt,.wr-num{font-size:13px}
   .wr-field-head{gap:6px}
   .wr-quick-btn{min-height:36px;max-width:62%;padding-left:8px;padding-right:8px}
   .wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:42px}
@@ -419,6 +419,9 @@ function initWaitRelay() {
 @media (prefers-reduced-motion:reduce){
   .wr-wait-banner,.wr-wait-body,.wr-wait-dot,.wr-modal-mask,.wr-modal,.wr-btn,.wr-seg-btn,.wr-quick-btn,.wr-cand,.wr-cand-check span,.wr-switch,.wr-switch::after,.wr-pill-btn,.wr-wait-toggle,.wr-modal-close,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-arrow,.wr-model-panel{transition:none!important;animation:none!important}
 }
+/* 框内字号智能分端自适应：桌面 13px、非苹果触屏 13.5px、苹果触屏文本输入 16px 防放大。 */
+@media (pointer:coarse){:root:not(.is-apple-touch) :is(.wr-filter,.wr-prompt,.wr-num){font-size:13.5px !important}}
+:root.is-apple-touch :is(.wr-filter,.wr-prompt,.wr-num){font-size:16px !important}
 `;
     const host = document.head || document.documentElement;
     if (host && typeof host.appendChild === 'function') host.appendChild(style);

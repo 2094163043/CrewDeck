@@ -230,7 +230,9 @@ def test_replay_and_attachments(tmp_path, monkeypatch):
         historic = dict(session_id='old',synced_msg_id=first['assistant_message']['id'])
         db.update_thread(tid, engine_sessions=dict(droid=historic,agy=dict(session_id='bad',synced_msg_id=assistant['id'])))
         again = post(f"{tid}/messages/{assistant['id']}/regenerate")
-        assert again['user_message'] == user and again['assistant_message']['id'] > assistant['id']
+        assert ({k: v for k, v in again['user_message'].items() if k != 'can_restore_workspace'} == user
+                and again['user_message'].get('can_restore_workspace') is False
+                and again['assistant_message']['id'] > assistant['id'])
         assert db.get_thread(tid)['engine_sessions'] == dict(droid=historic)
         edited = post(f"{tid}/messages/{user['id']}/edit",content='新问题',engine='droid')
         assert edited['user_message']['attachments'] == user['attachments']

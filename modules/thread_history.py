@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from contextlib import closing
 
 from fastapi import HTTPException
 
@@ -137,7 +138,8 @@ _ELIGIBLE = "role IN ('user','assistant') AND status!='streaming' AND content!='
 
 
 def preview(db, tid, before=None):
-    with db._connect() as conn:
+    # 只读查询改用只读连接池，避免占用全局写锁阻塞并发写入。
+    with closing(db._reader()) as conn:
         title = _source(conn, tid)
         rows = conn.execute(f'SELECT id,role,content FROM messages WHERE thread_id=? AND {_ELIGIBLE}'
                             + (' AND id<?' if before is not None else '') + ' ORDER BY id DESC LIMIT ?',

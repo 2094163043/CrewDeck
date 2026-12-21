@@ -142,7 +142,7 @@
       const missing = skillTargets.filter(t => !t.installed);
       const selected = new Set(Array.isArray(selectedIds) ? selectedIds.map(String) : []);
       const input = t => '<label class="chip-label"><input type="checkbox" data-skill-target="' + esc(t.id) + '" data-target-scope="' + esc(scope) + '"' +
-        (selected.has(t.id) ? ' checked' : '') + ' style="font-size:16px"> ' + esc(t.label || t.id) + '</label>';
+        (selected.has(t.id) ? ' checked' : '') + '> ' + esc(t.label || t.id) + '</label>';
       return '<div class="checkbox-group">' + installed.map(input).join('') + '</div>' +
         (missing.length ? '<details class="cli-missing-fold mcp-missing-targets"><summary>未安装 CLI（' + missing.length + '）</summary><div class="checkbox-group">' +
           missing.map(input).join('') + '</div></details>' : '');
@@ -184,12 +184,12 @@
       const tags = Array.isArray(editor.tags) ? editor.tags.join(', ') : (editor.tags || '');
       return '<form id="skillEditorForm" class="form-wrap skill-editor-form">' +
         '<h4>' + (editing ? '编辑自定义技能' : '新建自定义技能') + '</h4>' +
-        '<label>名称<input id="skillEdName" class="soft-input" type="text" required value="' + esc(editor.name || '') + '" placeholder="技能名称" style="font-size:16px"></label>' +
+        '<label>名称<input id="skillEdName" class="soft-input" type="text" required value="' + esc(editor.name || '') + '" placeholder="技能名称"></label>' +
         '<label>标识 Slug<input id="skillEdSlug" class="soft-input" type="text" required value="' + esc(editor.slug || '') + '" placeholder="小写字母、数字或短横线"' +
-        (editing ? ' readonly' : '') + ' style="font-size:16px"></label>' +
-        '<label>简介<input id="skillEdDesc" class="soft-input" type="text" value="' + esc(editor.description || '') + '" placeholder="一句话说明技能用途" style="font-size:16px"></label>' +
-        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="输入标签，逗号分隔" style="font-size:16px"></label>' +
-        '<label>正文 Markdown<textarea id="skillEdBody" class="soft-input" rows="8" placeholder="填写技能说明与执行指令…" style="font-size:16px">' + esc(editor.body || '') + '</textarea></label>' +
+        (editing ? ' readonly' : '') + '></label>' +
+        '<label>简介<input id="skillEdDesc" class="soft-input" type="text" value="' + esc(editor.description || '') + '" placeholder="一句话说明技能用途"></label>' +
+        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="输入标签，逗号分隔"></label>' +
+        '<label>正文 Markdown<textarea id="skillEdBody" class="soft-input" rows="8" placeholder="填写技能说明与执行指令…">' + esc(editor.body || '') + '</textarea></label>' +
         '<div class="mcp-block"><span class="field-label">同步到 CLI 目标</span>' + targetChooser(editor.syncTargets, 'editor') + '</div>' +
         '<div class="card-actions"><button type="submit" id="skillEdSaveBtn" class="solid-btn">保存</button>' +
         '<button type="button" id="skillEdCancelBtn" class="soft-btn">取消</button></div></form>';
@@ -220,7 +220,7 @@
           '</span><button type="button" class="soft-btn is-sm" data-detail-close>收起</button></div><pre class="skill-detail">' +
           esc(loading ? '正文加载中…' : (detailBody(s) || '暂无正文')) + '</pre>' + filesBlock(s) + '</div>';
         return '<div class="skill-row' + (expanded ? ' is-detail' : '') + '">' +
-          '<div class="skill-main"><label class="skill-check"><input type="checkbox" data-toggle="' + esc(id) + '"' + (on ? ' checked' : '') + ' style="font-size:16px"> ' +
+          '<div class="skill-main"><label class="skill-check"><input type="checkbox" data-toggle="' + esc(id) + '"' + (on ? ' checked' : '') + '> ' +
           '<span class="skill-name">' + esc(s.name || id) + '</span><span class="skill-layer">' + esc(layerLabel) + '</span>' + source + marketBadge(s) + syncedBadge(s) + '</label>' +
           (desc ? '<div class="skill-desc">' + esc(desc) + '</div>' : '') + '</div>' +
           '<div class="skill-row-actions"><button type="button" class="soft-btn is-sm' + (expanded ? ' is-active' : '') + '" data-detail="' + esc(id) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '">详情</button>' +
@@ -238,7 +238,7 @@
         }).join('') +
           '<span class="ext-search-wrap"><span class="ext-search-icon" aria-hidden="true">' +
           '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="4"/><path d="m9.2 9.2 3.3 3.3"/></svg></span>' +
-          '<input type="search" class="skill-kw" placeholder="搜索技能…" value="' + esc(ui.keyword) + '" style="font-size:16px"></span>' +
+          '<input type="search" class="skill-kw" placeholder="搜索技能…" value="' + esc(ui.keyword) + '"></span>' +
           '<button type="button" id="skillNewBtn" class="soft-btn is-sm is-accent">新建自定义</button></div>' +
         editorHtml() + '<div class="skill-list">' + (rows || '<div class="empty">暂无匹配技能</div>') + '</div>';
       if (scrollContainer) scrollContainer.scrollTop = prevScrollTop;

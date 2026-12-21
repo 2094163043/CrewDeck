@@ -97,6 +97,35 @@ class FakeElement {
     return index >= 0 ? list[index + 1] || null : null;
   }
 
+  get previousSibling() {
+    if (!this.parentNode) return null;
+    const list = this.parentNode.children;
+    const index = list.indexOf(this);
+    return index > 0 ? list[index - 1] : null;
+  }
+
+  after(node) {
+    if (!this.parentNode) return;
+    const list = this.parentNode.children;
+    const index = list.indexOf(this);
+    if (index < 0) return;
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this.parentNode;
+    list.splice(index + 1, 0, node);
+  }
+
+  replaceWith(node) {
+    if (!this.parentNode) return;
+    const parent = this.parentNode;
+    const list = parent.children;
+    const index = list.indexOf(this);
+    if (index < 0) return;
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = parent;
+    list[index] = node;
+    this.parentNode = null;
+  }
+
   appendChild(node) {
     if (node.parentNode) node.parentNode.removeChild(node);
     node.parentNode = this;
@@ -177,8 +206,8 @@ class FakeElement {
     const found = [];
     const walk = node => {
       for (const child of node.children) {
-        if (child.matches(selector)) found.push(child);
-        walk(child);
+        if (child.nodeType === 1 && child.matches(selector)) found.push(child);
+        if (child.nodeType === 1) walk(child);
       }
     };
     walk(this);
@@ -244,6 +273,16 @@ class FakeDocument {
     const node = new FakeElement(tag);
     node.ownerDocument = this;
     return node;
+  }
+
+  createTextNode(text) {
+    return {
+      nodeType: 3,
+      data: String(text == null ? '' : text),
+      parentNode: null,
+      get textContent() { return this.data; },
+      set textContent(value) { this.data = String(value == null ? '' : value); }
+    };
   }
 
   getElementById(id) {
@@ -422,7 +461,9 @@ test('点击行内展开编辑器，IME 组合回车不提交，保存后汇总�
 
   const style = document.getElementById('diff-annotations-style');
   assert.ok(style);
-  assert.match(style.textContent, /font-size:\s*16px/);
+  assert.match(style.textContent, /\.da-input\{[^}]*font-size:13px/);
+  assert.match(style.textContent, /@media \(pointer: coarse\)\{:root:not\(\.is-apple-touch\) \.da-input\{font-size:13\.5px\}\}/);
+  assert.match(style.textContent, /:root\.is-apple-touch \.da-input\{font-size:16px !important\}/);
   for (const variable of ['--bg', '--surface', '--text', '--border', '--accent']) {
     assert.ok(style.textContent.includes('var(' + variable), variable);
   }

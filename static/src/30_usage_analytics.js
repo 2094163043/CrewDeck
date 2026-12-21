@@ -18,6 +18,16 @@
   function isFailedUsageStatus(status) {
     return ['error', 'failed'].includes(String(status ?? '').trim().toLowerCase());
   }
+  function hasEffectiveUsage(item) {
+    const num = value => Number(value) || 0;
+    return num(item?.input_tokens) > 0 || num(item?.cached_tokens) > 0
+      || num(item?.output_tokens) > 0 || num(item?.reasoning_tokens) > 0
+      || num(item?.cost_usd) > 0;
+  }
+  // 失败记录仅在有效消耗 > 0 时照实计入，0 Token 且 0 费用的纯启动失败排除。
+  function isExcludedFailedUsage(item) {
+    return isFailedUsageStatus(item?.status) && !hasEffectiveUsage(item);
+  }
   function isCurrentUsageCacheSnapshot(cache) {
     return cache?.cache_schema_version === USAGE_CACHE_SCHEMA_VERSION;
   }
@@ -2793,7 +2803,7 @@
   // 汇总每日明细并补算前端排行所需的份额和平均耗时。
   function deriveUsageBreakdown(daily, field, key) {
     const rows = new Map();
-    const numericFields = ['tokens', 'total_tokens', 'input_tokens', 'cached_tokens', 'output_tokens', 'cost_usd', 'turns', 'turn_count', 'duration_ms'];
+    const numericFields = ['tokens', 'total_tokens', 'input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd', 'turns', 'turn_count', 'duration_ms'];
     for (const day of daily) {
       for (const item of Array.isArray(day?.[field]) ? day[field] : []) {
         if (!item || typeof item !== 'object') continue;
@@ -2809,6 +2819,8 @@
         for (const name of numericFields) {
           if (Number.isFinite(Number(item[name]))) row[name] = positive(row[name]) + positive(item[name]);
         }
+        // 任意一天的费用已知即视为费用已知，避免首日 cost_known=false 覆盖后续真实费用。
+        if (item.cost_known === true) row.cost_known = true;
         row._weighted_ms = (row._weighted_ms || 0) + positive(item.avg_ms) * positive(item.turns ?? item.turn_count);
       }
     }
@@ -2836,9 +2848,12 @@
     if (!wider) return {hit: null, exact: false};
     const daily = wider.daily.slice(-targetDays);
     const sum = field => daily.reduce((total, day) => total + positive(day?.[field]), 0);
+    // 只有末日确为当前应用时区今日时才把末日桶当作 today_tokens，避免 30 天旧快照误报今日消耗。
+    const todayKey = getTodayDateKeyCn();
+    const lastDay = daily.at(-1);
     const totals = {
       turns: sum('turns'),
-      today_tokens: daily.at(-1)?.tokens || 0,
+      today_tokens: normalizeUsageDayKey(lastDay?.date, todayKey) === todayKey ? positive(lastDay?.tokens) : 0,
       total_tokens: sum('tokens'),
       input_tokens: sum('input_tokens'),
       cached_tokens: sum('cached_tokens'),
@@ -5216,11 +5231,13 @@
 
   function applyUsageSummary(data, revision, acctRev) {
     if (!data || typeof data !== 'object') return;
+    // 必须在 quotas_only 回填旧统计之前判断是否真正带回新统计，避免把旧快照误当新鲜数据清脏。
+    const quotasOnly = data.quotas_only === true;
     const hasFreshAnalytics = Boolean(data.analytics || data.usage);
     const previousCache = state.usageCache;
     // 配额轻量响应不带统计：原位保留统计与多窗口归档，切回统计页无需重算。
     // 并行统计先回时 analytics 可能已合并进来，缺失的归档与出口仍须沿用旧快照。
-    if (data.quotas_only === true && previousCache) {
+    if (quotasOnly && previousCache) {
       const previousAnalytics = previousCache.analytics || previousCache.usage || null;
       // quotas_only=1 只刷新配额，绝不允许覆盖或清空已有统计与账号今日 Token 消耗。
       if (previousAnalytics) {
@@ -5263,6 +5280,9 @@
     if (hasFreshAnalytics) {
       state.usageAnalyticsStale = false;
       ++usageAnalyticsSeq;
+    } else if (quotasOnly) {
+      // quotas_only 只代表配额新鲜，统计仍需在首次打开面板时单独拉取。
+      state.usageAnalyticsStale = true;
     }
     persistUsageSnapshot();
   }
@@ -5434,12 +5454,64 @@
   }
 
   // ===== 新用量工作台：日期/账号提取助手、主从双栏渲染与局部更新 =====
+  // 应用时区配置：优先 state.timezone 指定的 IANA 时区，非法或未设时安全回退东八区 UTC+8。
+  function usageTimezoneConfig() {
+    const raw = state?.timezone;
+    const candidate = typeof raw?.name === 'string' ? raw.name.trim() : '';
+    if (candidate) {
+      try {
+        const fmt = new Intl.DateTimeFormat('en-US', { timeZone: candidate, year: 'numeric', month: '2-digit', day: '2-digit' });
+        if (fmt) return { name: candidate, valid: true };
+      } catch (_) {}
+    }
+    return { name: 'Asia/Shanghai', valid: false };
+  }
+  function usageDatePartsInTimezone(nowMs, timeZone) {
+    const date = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now());
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone, year: 'numeric', month: '2-digit', day: '2-digit'
+      }).formatToParts(date);
+      const map = {};
+      for (const part of parts) if (part && part.type !== 'literal') map[part.type] = part.value;
+      if (/^\d{4}$/.test(map.year || '') && /^\d{2}$/.test(map.month || '') && /^\d{2}$/.test(map.day || '')) {
+        return { year: map.year, month: map.month, day: map.day };
+      }
+    } catch (_) {}
+    // 安全回退东八区 UTC+8。
+    const shifted = new Date(date.getTime() + 8 * 3600 * 1000);
+    return {
+      year: String(shifted.getUTCFullYear()),
+      month: String(shifted.getUTCMonth() + 1).padStart(2, '0'),
+      day: String(shifted.getUTCDate()).padStart(2, '0'),
+    };
+  }
+  function usageTimezoneOffsetMinutes(nowMs = Date.now()) {
+    const { name } = usageTimezoneConfig();
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone: name, timeZoneName: 'longOffset' })
+        .formatToParts(new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()));
+      const label = parts.find(part => part && part.type === 'timeZoneName')?.value || '';
+      const m = label.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
+      if (m) {
+        const mins = Number(m[2]) * 60 + Number(m[3] || 0);
+        return m[1] === '-' ? -mins : mins;
+      }
+    } catch (_) {}
+    return 480;
+  }
+  function usageTimezoneOffsetLabel(nowMs = Date.now()) {
+    const minutes = usageTimezoneOffsetMinutes(nowMs);
+    const sign = minutes < 0 ? '-' : '+';
+    const abs = Math.abs(minutes);
+    const hours = Math.floor(abs / 60);
+    const rest = abs % 60;
+    return `UTC${sign}${hours}${rest ? `:${String(rest).padStart(2, '0')}` : ''}`;
+  }
   function getTodayDateKeyCn(nowMs = Date.now()) {
-    const shifted = new Date(Number(nowMs) + 8 * 3600 * 1000);
-    const y = shifted.getUTCFullYear();
-    const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-    const d = String(shifted.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    const { name } = usageTimezoneConfig();
+    const parts = usageDatePartsInTimezone(nowMs, name);
+    return `${parts.year}-${parts.month}-${parts.day}`;
   }
   function shiftUsageDateKeyCn(dateKey, deltaDays) {
     const m = String(dateKey || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -5450,7 +5522,7 @@
     const d = String(date.getUTCDate()).padStart(2, '0');
     return `${y}-${mo}-${d}`;
   }
-  // 后端 daily[].date 为 MM-DD，统一换算为东八区完整日期键，跨年窗口按今天倒推年份。
+  // 后端 daily[].date 为 MM-DD，统一换算为应用时区完整日期键，跨年窗口按今天倒推年份。
   function normalizeUsageDayKey(raw, todayKey = getTodayDateKeyCn()) {
     const text = String(raw ?? '').trim();
     if (!text) return '';
@@ -5503,6 +5575,29 @@
       .map(item => ({...item, cost_usd: Number(item.cost_usd.toFixed(6))}))
       .sort((a, b) => (b.total_tokens - a.total_tokens) || a.model.localeCompare(b.model));
   }
+  // 统计某引擎已知账号数：综合配额卡、账号配额缓存与账号组，供单账号回退判定使用。
+  function usageEngineKnownAccountCount(engine) {
+    const target = String(engine || '').trim();
+    if (!target) return 0;
+    const match = value => {
+      const e = String(value || '').trim();
+      return e === target || (uiWorkbuddyFamily(e) && uiWorkbuddyFamily(target));
+    };
+    let max = 0;
+    const cards = Array.isArray(state.usageCache?.quotas) ? state.usageCache.quotas : [];
+    for (const card of cards) {
+      if (!card || !match(card.engine)) continue;
+      if (Number.isFinite(Number(card.account_count))) max = Math.max(max, Number(card.account_count));
+      if (Array.isArray(card.accounts_quotas)) max = Math.max(max, card.accounts_quotas.length);
+    }
+    for (const [eng, bucket] of Object.entries(state.accountQuotas || {})) {
+      if (!match(eng)) continue;
+      if (Array.isArray(bucket?.accounts)) max = Math.max(max, bucket.accounts.length);
+    }
+    const group = typeof engineGroup === 'function' ? engineGroup(target) : null;
+    if (Array.isArray(group?.items)) max = Math.max(max, group.items.length);
+    return max;
+  }
   function findUsageAccountRowInDay(day, engine, accountId) {
     const rows = Array.isArray(day?.by_account) ? day.by_account.filter(Boolean) : [];
     if (!rows.length) return null;
@@ -5513,20 +5608,34 @@
       pool = rows.filter(row => uiWorkbuddyFamily(String(row.engine || '').trim()));
     }
     if (!pool.length) return null;
+    const rowId = row => String(row?.account_id ?? '').trim();
+    const isUntracked = id => id === '' || id === 'default' || id === '__untracked__';
+    // 1) 精确 account_id 优先，任何情况下都不被回退逻辑覆盖。
     if (targetId) {
-      const exact = pool.find(row => String(row.account_id ?? '').trim() === targetId);
+      const exact = pool.find(row => rowId(row) === targetId);
       if (exact) return exact;
-      if (targetId === 'default') {
-        const blank = pool.find(row => !String(row.account_id ?? '').trim());
-        if (blank) return blank;
-      }
+    }
+    const knownAccountCount = usageEngineKnownAccountCount(targetEngine);
+    const concreteIds = [...new Set(pool.map(rowId).filter(id => id && !isUntracked(id)))];
+    const multiAccount = knownAccountCount > 1 || concreteIds.length > 1;
+    // 2) default 仅在单账号且未归属其他具体账号时匹配空 account_id 或 __untracked__。
+    if (targetId === 'default' && !multiAccount && !concreteIds.length) {
+      const untracked = pool.find(row => rowId(row) === '' || rowId(row) === '__untracked__');
+      if (untracked) return untracked;
+    }
+    if (targetId) {
       const byName = pool.find(row => String(row.account_name ?? '').trim() === targetId);
       if (byName) return byName;
     }
-    // 单账号引擎只有一行归属记录时，允许账号 ID 缺省或名称不一致的容错回退。
-    if (pool.length === 1) return pool[0];
-    if (!targetId) return pool.find(row => String(row.account_id ?? '').trim() === 'default') || pool[0];
-    return null;
+    // 3) 单账号容错回退：多账号引擎或记录已明确归属其他具体账号时，严禁 pool.length===1 串号。
+    if (multiAccount) return null;
+    if (targetId) {
+      if (pool.length === 1 && isUntracked(rowId(pool[0]))) return pool[0];
+      return null;
+    }
+    const untracked = pool.find(row => isUntracked(rowId(row)));
+    if (untracked) return untracked;
+    return pool.length === 1 ? pool[0] : null;
   }
   function usageSeriesRowToUsage(day, row, dateKey) {
     const models = normalizeUsageModels(row?.models || []);
@@ -5569,6 +5678,52 @@
     const day = (Array.isArray(an?.daily) ? an.daily : []).find(item => normalizeUsageDayKey(item?.date, todayKey) === key) || null;
     const row = day ? findUsageAccountRowInDay(day, engine, accountId) : null;
     return usageSeriesRowToUsage(day, row, key);
+  }
+  // 同屏「今日」统一口径：全局栏、Hero 卡与引擎组头共用同一今日桶与回退链。
+  function findUsageTodayDay(data, todayKey = getTodayDateKeyCn()) {
+    const an = currentUsageAnalytics(data);
+    const daily = Array.isArray(an?.daily) ? an.daily : [];
+    return daily.find(day => normalizeUsageDayKey(day?.date, todayKey) === todayKey) || null;
+  }
+  function resolveUsageTodayTokens(data, todayKey = getTodayDateKeyCn()) {
+    const an = currentUsageAnalytics(data);
+    const totals = an?.totals || {};
+    const todayDay = findUsageTodayDay(data, todayKey);
+    const candidates = [positive(totals.today_tokens), positive(todayDay?.tokens)];
+    if (todayDay && Array.isArray(todayDay.by_account)) {
+      candidates.push(todayDay.by_account.reduce((sum, row) => sum + positive(row?.total_tokens ?? row?.tokens), 0));
+    }
+    return Math.max(0, ...candidates);
+  }
+  function resolveUsageEngineTodayTokens(data, engine, accounts = [], todayKey = getTodayDateKeyCn()) {
+    const an = currentUsageAnalytics(data);
+    const targetEngine = String(engine || '').trim();
+    const matchEngine = value => {
+      const e = String(value || '').trim();
+      return e === targetEngine || (uiWorkbuddyFamily(e) && uiWorkbuddyFamily(targetEngine));
+    };
+    const candidates = [];
+    const byEngine = (Array.isArray(an?.by_engine) ? an.by_engine : []).find(row => row && matchEngine(row.engine));
+    if (byEngine && byEngine.today_tokens != null && Number.isFinite(Number(byEngine.today_tokens))) {
+      candidates.push(positive(byEngine.today_tokens));
+    }
+    const todayDay = findUsageTodayDay(data, todayKey);
+    if (todayDay) {
+      const dayEngineRow = (Array.isArray(todayDay.by_engine) ? todayDay.by_engine : []).find(row => row && matchEngine(row.engine));
+      if (dayEngineRow) {
+        const raw = dayEngineRow.tokens ?? dayEngineRow.total_tokens;
+        if (raw != null && Number.isFinite(Number(raw))) candidates.push(positive(raw));
+      }
+    }
+    let accountSum = 0;
+    let hasAccount = false;
+    for (const acct of Array.isArray(accounts) ? accounts : []) {
+      if (acct?.logged_in !== true) continue;
+      hasAccount = true;
+      accountSum += getAccountDayUsage(data, engine, workbenchAccountId(acct), todayKey).total_tokens;
+    }
+    if (hasAccount) candidates.push(accountSum);
+    return candidates.length ? Math.max(0, ...candidates) : 0;
   }
   function getAccountRangeUsage(data, engine, accountId, days = state.usageDays) {
     const targetDays = Number(days) === 30 ? 30 : 7;
@@ -6170,9 +6325,9 @@
     const totals = an?.totals || {};
     const daily = Array.isArray(an?.daily) ? an.daily : [];
     const todayKey = getTodayDateKeyCn();
-    const todayDay = daily.find(day => normalizeUsageDayKey(day?.date, todayKey) === todayKey) || {};
+    const todayDay = findUsageTodayDay(data, todayKey) || {};
     const days = Number(state.usageDays) === 30 ? 30 : 7;
-    const todayTokens = positive(totals.today_tokens) || positive(todayDay.tokens);
+    const todayTokens = resolveUsageTodayTokens(data, todayKey);
     const todayTurns = positive(todayDay.turns);
     const todayCost = positive(todayDay.cost_usd);
     const loggedInCount = model?.loggedInAccounts?.length || 0;
@@ -6207,10 +6362,10 @@
     }
     const dateStr = (() => {
       try {
-        const d = new Date(Date.now() + 8 * 3600 * 1000);
-        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-        const dd = String(d.getUTCDate()).padStart(2, '0');
-        return `UTC+8 ${mm}-${dd}`;
+        const nowMs = Date.now();
+        const { name } = usageTimezoneConfig();
+        const parts = usageDatePartsInTimezone(nowMs, name);
+        return `${usageTimezoneOffsetLabel(nowMs)} ${parts.month}-${parts.day}`;
       } catch (_) { return ''; }
     })();
     let pillHtml = '';
@@ -6266,11 +6421,7 @@
       const loggedAccounts = sortWorkbenchAccounts(entry.accounts.filter(acct => acct.logged_in === true), engine);
       if (!loggedAccounts.length) continue;
       const visibleAccounts = loggedAccounts;
-      const byEngine = (Array.isArray(an?.by_engine) ? an.by_engine : []).find(row => row && String(row.engine) === engine);
-      let engineToday = byEngine && byEngine.today_tokens != null ? positive(byEngine.today_tokens) : null;
-      if (engineToday === null) {
-        engineToday = entry.accounts.reduce((sum, acct) => sum + (acct.logged_in === true ? getAccountDayUsage(data, engine, workbenchAccountId(acct), todayKey).total_tokens : 0), 0);
-      }
+      const engineToday = resolveUsageEngineTodayTokens(data, engine, entry.accounts, todayKey);
       const subagent = typeof resolveUsageSubagentAccount === 'function' ? resolveUsageSubagentAccount(engine, entry.accounts) : null;
       const subagentId = subagent ? String(subagent.account_id || '') : '';
       const boundProviderIds = [...new Set(visibleAccounts.map(acct => resolveAccountProvider(acct, model?.providers)?.pid).filter(pid => pid && providerSupportsRemoteQuota((model?.providers || []).find(p => String(p.id) === pid))))];
@@ -7066,9 +7217,9 @@
     const totals = an?.totals || {};
     const daily = Array.isArray(an?.daily) ? an.daily : [];
     const todayKey = getTodayDateKeyCn();
-    const todayDay = daily.find(day => normalizeUsageDayKey(day?.date, todayKey) === todayKey) || {};
+    const todayDay = findUsageTodayDay(data, todayKey) || {};
     const days = Number(state.usageDays) === 30 ? 30 : 7;
-    const todayTokens = positive(totals.today_tokens) || positive(todayDay.tokens);
+    const todayTokens = resolveUsageTodayTokens(data, todayKey);
     const todayTurns = positive(todayDay.turns);
     const todayCost = positive(todayDay.cost_usd);
     const periodCost = positive(totals.cost_usd);
@@ -7749,6 +7900,38 @@
     `;
   }
 
+  // 面板可见时的节流静默统计刷新：首个事件立即触发，窗口内后续事件合并为尾部一次，保持按钮不抖动。
+  let usageAnalyticsLiveRefreshTimer = null;
+  let usageAnalyticsLiveRefreshAt = 0;
+  function scheduleUsageAnalyticsRefresh(delay = 600) {
+    if (typeof usageVisible !== 'function' || !usageVisible()) return;
+    if (!(state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) return;
+    if (typeof refreshUsageAnalyticsOnly !== 'function') return;
+    const interval = Math.max(0, Number(delay) || 600);
+    const now = Date.now();
+    const run = () => {
+      usageAnalyticsLiveRefreshAt = Date.now();
+      state.usageAnalyticsStale = false;
+      void refreshUsageAnalyticsOnly({force: false, manual: false});
+    };
+    if (now - usageAnalyticsLiveRefreshAt >= interval) {
+      if (usageAnalyticsLiveRefreshTimer && typeof clearTimeout === 'function') {
+        clearTimeout(usageAnalyticsLiveRefreshTimer);
+        usageAnalyticsLiveRefreshTimer = null;
+      }
+      run();
+      return;
+    }
+    if (typeof setTimeout !== 'function') return;
+    if (usageAnalyticsLiveRefreshTimer && typeof clearTimeout === 'function') clearTimeout(usageAnalyticsLiveRefreshTimer);
+    usageAnalyticsLiveRefreshTimer = setTimeout(() => {
+      usageAnalyticsLiveRefreshTimer = null;
+      if (!usageVisible()) return;
+      if (!(state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) return;
+      run();
+    }, Math.max(50, interval - (now - usageAnalyticsLiveRefreshAt)));
+  }
+
   async function openUsageSheet(forceRefresh = false, initialTab = '', queryAgy = false) {
     state.budgetEditingId = '';
     state.gwDetailOpen = false;
@@ -7771,8 +7954,10 @@
     // 无有效统计时自动拉取完整 /api/usage/summary?days=<days>，避免 analytics_only 返回空统计。
     if (!hasAnalytics || staleDays) return refreshUsageView(forceRefresh, queryAgy, false);
     if (forceRefresh) return refreshUsageView(true, queryAgy, true);
-    if (state.usageAnalyticsStale) return refreshUsageAnalyticsOnly({force: false, manual: false});
+    // 配额与统计同时过期时优先拉完整汇总，一次同时刷新配额与统计。
     if (state.usageStale) return refreshUsageView(false, queryAgy, false);
+    // 仅统计过期（如首屏 quotas_only 预热完成后）时只补拉 analytics_only 统计。
+    if (state.usageAnalyticsStale) return refreshUsageAnalyticsOnly({force: false, manual: false});
     return true;
   }
 
@@ -7847,6 +8032,9 @@
     const workbenchMounted = Boolean(usageBody()?.querySelector?.('[data-usage-workbench]'));
     // 旧统计页任何刷新（手动、过期补拉、天数切换后的补取）统一走独立 analytics_only，不触碰配额；新工作台冷启动需全量 summary。
     if (!workbenchMounted && state.usageTab === 'analytics' && !quotaSnapshotOnly && !forceQuota) {
+      const currentAnalytics = state.usageCache?.analytics || state.usageCache?.usage || {};
+      const needsAnalytics = Boolean(state.usageAnalyticsStale) || Number(currentAnalytics.days) !== days;
+      if (!forceRefresh && !needsAnalytics) return true;
       return refreshUsageAnalyticsOnly({ force: forceRefresh, manual: forceRefresh });
     }
     // WS 刷新等待当前天数切换落盘后再发全量请求，避免其序号让轻量切换结果被丢弃。
@@ -7857,7 +8045,7 @@
     const currentAnalytics = typeof currentUsageAnalytics === 'function'
       ? currentUsageAnalytics()
       : (state.usageCache?.analytics || state.usageCache?.usage || {});
-    const fetchNeeded = quotaSnapshotOnly || !state.usageCache || state.usageStale || forceRefresh || forceQuota || Number(currentAnalytics.days) !== days;
+    const fetchNeeded = quotaSnapshotOnly || !state.usageCache || state.usageStale || state.usageAnalyticsStale || forceRefresh || forceQuota || Number(currentAnalytics.days) !== days;
     if (!fetchNeeded) return true;
     const active = quotaSnapshotOnly ? null : (usageLoad?.seq === state.usageReqSeq ? usageLoad : null);
     // 配额强刷在途时统计请求仍可并行完成。
@@ -8131,8 +8319,8 @@
       catch(err){showToast(err.message);return;}
     }
     const ctx=computeActiveContextStats(messages), groups=new Map(), subGroups=new Map();
-    // 当前上下文仍按完整会话计算；账单仅累加非失败助手消息，cancelled / interrupted 保留。
-    const billMessages=messages.filter(m=>m.role==='assistant'&&!isFailedUsageStatus(m.status));
+    // 当前上下文仍按完整会话计算；账单计入 cancelled / interrupted 及有有效消耗的失败轮次，仅排除 0 消耗纯启动失败。
+    const billMessages=messages.filter(m=>m.role==='assistant'&&!isExcludedFailedUsage(m));
     let billCost=0,billCostKnown=true,mainTotalTokens=0;
     let subTotalTokens=0,subRunCount=0,subTotalCost=0;
     const phases=Object.fromEntries(phaseKeys.map(key=>[key,{tokens:0,cost_usd:0,estimated:false}]));
@@ -8144,10 +8332,10 @@
       if(!groups.has(key))groups.set(key,{engine:m.engine,model:m.model,pricing:sm.pricing,cost_known:true,turns:0,input_tokens:0,cached_tokens:0,output_tokens:0,cost_usd:0});
       const group=groups.get(key); group.turns++;group.cost_known &&= sm.cost_known;
       for(const field of ['input_tokens','cached_tokens','output_tokens','cost_usd'])group[field]+=sm[field];
-      // 同步汇总本轮及全会话有效子代理消耗；失败态子代理不进入账单与分组。
+      // 同步汇总本轮及全会话有效子代理消耗；有有效消耗的失败子代理照实计入，仅排除 0 消耗纯启动失败。
       let turnSubTokens=0,turnSubCount=0,turnSubCost=0;
       for(const run of Array.isArray(m.subagent_runs)?m.subagent_runs:[]){
-        if(isFailedUsageStatus(run?.status))continue;
+        if(isExcludedFailedUsage(run))continue;
         const input=positive(run?.input_tokens),cached=Math.min(input,positive(run?.cached_tokens)),output=positive(run?.output_tokens);
         const tokens=Math.max(input+output,positive(run?.stage_metrics?.total_tokens));
         const cost=positive(run?.cost_usd),runKnown=run?.stage_metrics?.cost_known!==false;

@@ -1,5 +1,10 @@
 import json
+import os
 import unittest
+
+# 验收进程可能继承线上 HUB_ACCESS_MODE=password；本组路由测试使用隔离临时库且不登录，
+# 必须在任何 app 构造前固定为 private，避免环境变量把临时 TestClient 误判为 401。
+os.environ['HUB_ACCESS_MODE'] = 'private'
 
 import pytest
 
@@ -388,3 +393,115 @@ def test_pi_models_dir_prefers_env_override(monkeypatch):
     expected = APP_ROOT / ('.node24-global/lib/node_modules/@earendil-works/pi-coding-agent/'
                            'node_modules/@earendil-works/pi-ai/dist/providers/data')
     assert pmc.PI_AI_MODELS_DIR == expected
+
+
+def test_effort_suffix_stripping_and_orchestrator_pricing():
+    from modules.telemetry_core import MODEL_PRICING_PER_1M, resolve_model_rates
+
+    for suffix in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'):
+        rates = resolve_model_rates('agy', f'gemini-4-neon-{suffix}')
+        assert rates['pricing_known'] is True and rates['matched_model'] == 'gemini-4-neon'
+    expected_models = {
+        'gemini-pro-orchestrator': (4.0, 0.20, 20.0),
+        'gemini-pro-orchestrator-neon': (3.0, 0.15, 15.0),
+        'gemini-pro-orchestrator-argon': (4.0, 0.20, 20.0),
+        'deepseek-v4.1': (0.14, 0.02, 0.28),
+        'deepseek-v4.1-flash': (0.14, 0.02, 0.28),
+    }
+    for model, expected in expected_models.items():
+        assert MODEL_PRICING_PER_1M[model] == expected
+        rates = resolve_model_rates('agy', model)
+        assert rates['pricing_known'] is True and rates['matched_model'] == model
+        assert tuple(rates[key] for key in ('in_per_1m', 'cache_per_1m', 'out_per_1m')) == pytest.approx(expected)
+    assert resolve_model_rates('agy', 'gemini-pro-orchestrator-neon-high')['matched_model'] == 'gemini-pro-orchestrator-neon'
+
+
+def test_partial_unknown_model_usage_never_claims_known_cost():
+    from modules.telemetry_core import build_stage_metrics, estimate_model_usage_cost_usd
+
+    model_usage = {
+        'gemini-4-neon': {'inputTokens': 1_000_000, 'outputTokens': 100_000},
+        'future-unknown-sku': {'inputTokens': 1_000_000, 'outputTokens': 100_000},
+    }
+    mu_cost, mu_known, rows = estimate_model_usage_cost_usd('agy', model_usage)
+    assert mu_known is False and len(rows) == 2
+    assert rows[0]['cost_known'] is True and rows[1]['cost_known'] is False
+    assert mu_cost == pytest.approx(4.5)
+    metrics = build_stage_metrics('agy', 'gemini-4-neon', input_tokens=2_000_000, cached_tokens=0,
+                                  output_tokens=200_000, exact_usage=True, model_usage=model_usage)
+    assert metrics['cost_known'] is False
+    # 回退主模型费率覆盖全部 token 规模，不能只保留已知 SKU 的低估成本。
+    known_only = (1_000_000 * 3 + 100_000 * 15) / 1_000_000
+    assert metrics['cost_usd'] > known_only
+
+
+def test_workbuddy_intl_finished_preserves_cost_usd():
+    from modules.cli_runners import StreamTurnAccumulator
+
+    acc = StreamTurnAccumulator('workbuddy_intl', model='deepseek-v4.1-flash')
+    acc.record_api_step(1_000_000, 100_000, 200_000)
+    live = acc.build_telemetry(model='deepseek-v4.1-flash', user_prompt='', final_prompt='',
+                               duration_ms=1000, finished=False)
+    done = acc.build_telemetry(model='deepseek-v4.1-flash', user_prompt='', final_prompt='',
+                               duration_ms=1000, finished=True)
+    assert done['cost_usd'] > 0 and done['cost_known'] is True
+    assert done['cost_usd'] == pytest.approx(live['cost_usd'])
+    assert done['workbuddy_site'] == 'International'
+
+
+def test_main_streaming_live_usage_writes_db_and_broadcasts_without_gateway(tmp_path, monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from modules import cli_runners as cli
+    from modules.db import HubDatabase
+    from modules.exit_proxy import LocalExitProxyRouter
+
+    db = HubDatabase(tmp_path / 'hub.db')
+    try:
+        tid = db.create_thread(workspace_dir=str(tmp_path))['id']
+        mid = db.add_message(tid, 'assistant', '', engine='claude', model='claude-sonnet-4-6',
+                             status='streaming')['id']
+        manager = cli.ThreadRunManager(db, LocalExitProxyRouter())
+        home = tmp_path / 'home'
+        home.mkdir()
+        monkeypatch.setattr(cli, 'get_runner_user_env', lambda: ({'HOME': str(home)}, None))
+        monkeypatch.setattr(cli, 'build_cli_command',
+                            lambda *args, **kwargs: ([sys.executable, '-c', 'pass'], None))
+        monkeypatch.setattr(manager.exit_router, 'build_cli_env', lambda env, *args, **kwargs: env)
+        monkeypatch.setattr(cli.gb, 'provider_for_engine', lambda *args, **kwargs: None)
+        monkeypatch.setattr(cli.gb, 'local_provider_for_default', lambda *args, **kwargs: None)
+        monkeypatch.setattr(cli.gb, 'local_gateway', lambda *args, **kwargs: False)
+        monkeypatch.setattr(cli.gb, 'configure_env', lambda db, engine, env, model: model or 'claude-sonnet-4-6')
+
+        def fake_proc(*args, **kwargs):
+            stdout = asyncio.StreamReader()
+            stdout.feed_data((json.dumps({'type': 'assistant', 'message': {
+                'id': 'msg-1',
+                'usage': {'input_tokens': 100, 'cache_read_input_tokens': 10, 'output_tokens': 20},
+            }}) + '\n').encode())
+            stdout.feed_eof()
+            stderr = asyncio.StreamReader()
+            stderr.feed_eof()
+            stdin = SimpleNamespace(write=lambda payload: None, drain=AsyncMock(),
+                                    close=lambda: None, is_closing=lambda: False)
+            return SimpleNamespace(stdin=stdin, stdout=stdout, stderr=stderr,
+                                   wait=AsyncMock(return_value=0), returncode=0, pid=123456)
+
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', AsyncMock(side_effect=fake_proc))
+        queue = manager.subscribe_global()
+        acc, rc, error = asyncio.run(manager._execute_cli_once(
+            thread_id=tid, assistant_msg_id=mid, engine='claude', prompt_to_send='测试流式用量',
+            workspace_dir=str(tmp_path), model='claude-sonnet-4-6', effort='', permission_mode='auto',
+            effective_exit='auto', resume_session_id=None, exit_ip='', progress=lambda: None))
+        assert (rc, error) == (0, '')
+        row = next(m for m in db.list_messages(tid) if m['id'] == mid)
+        assert (row['input_tokens'], row['cached_tokens'], row['output_tokens']) == (110, 10, 20)
+        assert row['cost_usd'] > 0 and row['stage_metrics']['input_tokens'] == 110
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        assert any(event.get('type') == 'usage_updated' for event in events)
+    finally:
+        db.close()

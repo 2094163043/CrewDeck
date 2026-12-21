@@ -189,7 +189,7 @@
 .tma-payload pre{margin:0;padding:0 10px 10px;font:12px/1.6 'JetBrains Mono',monospace;color:var(--ink,#1a2030);white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere}
 .tma-appr-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .tma-appr-foot .tma-btn{flex:0 0 auto;flex-shrink:0;white-space:nowrap}
-.tma-note{flex:1 1 140px;min-width:120px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:7px 10px;outline:none;transition:border-color .16s ease}
+.tma-note{flex:1 1 140px;min-width:120px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:13px;padding:7px 10px;outline:none;transition:border-color .16s ease}
 .tma-note:focus{border-color:var(--accent,#4f63eb)}
 .tma-btn{flex:none;flex-shrink:0;white-space:nowrap;border:1px solid var(--line-strong,rgba(120,127,140,.24));border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font:600 12.5px/1 inherit;padding:8px 13px;cursor:pointer;transition:background .16s ease,opacity .16s ease,transform .16s ease}
 @media (hover:hover) and (pointer:fine){.tma-btn:hover{background:var(--hover,rgba(120,127,140,.1))}}
@@ -213,7 +213,7 @@
 
 /* 长期记忆弹窗。 */
 .tma-mem-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px}
-.tma-mem-search{flex:1;border:1px solid var(--line,#e2e6ee);border-radius:10px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:8px 12px;outline:none;transition:border-color .16s ease}
+.tma-mem-search{flex:1;border:1px solid var(--line,#e2e6ee);border-radius:10px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:13px;padding:8px 12px;outline:none;transition:border-color .16s ease}
 .tma-mem-search:focus{border-color:var(--accent,#4f63eb)}
 .tma-chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
 .tma-chip{border:1px solid var(--line,#e2e6ee);border-radius:999px;background:transparent;color:var(--ink-3,#7a828f);font:600 11.5px/1 inherit;padding:5px 11px;cursor:pointer;transition:background .16s ease,color .16s ease,border-color .16s ease}
@@ -234,14 +234,16 @@
 @media (hover:hover) and (pointer:fine){.tma-mini.del:hover{border-color:var(--err,#d94862);color:var(--err,#d94862)}}
 /* 启停开关：纯 transform 滑块。 */
 .tma-switch{position:relative;flex:none;width:34px;height:20px;display:inline-block;cursor:pointer}
-.tma-switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;font-size:16px}
+.tma-switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
 .tma-switch i{position:absolute;inset:0;border-radius:999px;background:var(--hover,rgba(120,127,140,.28));transition:background .18s ease;pointer-events:none}
 .tma-switch i::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--surface,#fff);box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .18s cubic-bezier(.22,1,.36,1)}
 .tma-switch input:checked + i{background:var(--ok,#13966b)}
 .tma-switch input:checked + i::after{transform:translateX(14px)}
-/* 新建/就地编辑表单：移动端输入字号全部 >=16px。 */
+/* 新建/就地编辑表单：字号智能分端自适应（桌面 13px / 非苹果触屏 13.5px / 苹果触屏文本输入 16px 防放大）。 */
 .tma-form{border:1px solid var(--accent,#4f63eb);border-radius:12px;padding:11px;margin-bottom:10px;background:var(--accent-soft,rgba(79,99,235,.06));animation:tmaFadeIn .2s ease both}
-.tma-form input,.tma-form textarea,.tma-form select{width:100%;box-sizing:border-box;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:8px 10px;outline:none;margin-bottom:8px;font-family:inherit}
+.tma-form input,.tma-form textarea,.tma-form select{width:100%;box-sizing:border-box;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:13px;padding:8px 10px;outline:none;margin-bottom:8px;font-family:inherit}
+@media (pointer:coarse){:root:not(.is-apple-touch) :is(.tma-note,.tma-mem-search,.tma-form input,.tma-form textarea){font-size:13.5px}}
+:root.is-apple-touch :is(.tma-note,.tma-mem-search,.tma-form input,.tma-form textarea){font-size:16px}
 .tma-form textarea{min-height:64px;resize:vertical}
 .tma-form-row{display:flex;gap:8px}
 .tma-form-row>*{flex:1;min-width:0}

@@ -134,7 +134,7 @@ function initInteractiveQuestions() {
 .iq-dock-actions{display:flex;align-items:center;gap:8px;min-width:0;flex:0 0 auto}
 .iq-dock-hint{flex:none;color:var(--ink-3,#7b8494);font-size:11px;white-space:nowrap}
 .iq-collapse-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:36px;max-width:100%;padding:5px 10px;border:1px solid var(--line,#e5e7eb);border-radius:8px;background:var(--surface-soft,#f3f5f9);color:var(--ink-2,#455166);font-family:inherit;font-size:12px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-collapse-btn:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}
+@media (hover: hover) and (pointer: fine){.iq-collapse-btn:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}}
 /* 收起态只保留一行头部，摘要单行省略，点击整条即可展开。 */
 .iq-dock.is-collapsed{margin-bottom:8px;padding:6px 10px}
 .iq-dock.is-collapsed .iq-dock-head{min-height:36px;margin-bottom:0;cursor:pointer;animation:iq-dock-collapse-in 140ms ease-out}
@@ -144,7 +144,7 @@ function initInteractiveQuestions() {
 .iq-stepper{display:flex;gap:6px;max-width:100%;margin:0 0 10px;padding:2px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none}
 .iq-stepper::-webkit-scrollbar{display:none}
 .iq-step{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;min-width:40px;min-height:40px;padding:0 10px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-family:inherit;font-size:12px;font-weight:600;line-height:1;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-step:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));color:var(--ink,#172033)}
+@media (hover: hover) and (pointer: fine){.iq-step:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));color:var(--ink,#172033)}}
 .iq-step.is-answered{border-color:color-mix(in srgb,var(--ok,#13966b) 34%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--ok,#13966b) 8%,var(--surface,#fff));color:var(--ok,#13966b)}
 .iq-step.is-current{border-color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1));color:var(--accent,#4f63eb)}
 .iq-step:disabled{cursor:default;opacity:.6}
@@ -161,7 +161,7 @@ function initInteractiveQuestions() {
 .iq-required{flex:none;margin-top:1px;padding:2px 5px;border-radius:5px;background:color-mix(in srgb,var(--warn,#d48216) 9%,var(--surface,#fff));color:var(--warn,#d48216);font-size:10px;line-height:1.4}
 .iq-options{display:grid;gap:8px;min-width:0;margin:0;padding:0;border:0}
 .iq-option{display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:start;gap:10px;width:100%;min-width:0;min-height:44px;margin:0;padding:10px 12px;border:1px solid var(--line,#e5e7eb);border-radius:11px;background:var(--surface,#fff);color:var(--ink,#172033);font:inherit;text-align:left;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-option:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface-soft,#f3f5f9)}
+@media (hover: hover) and (pointer: fine){.iq-option:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface-soft,#f3f5f9)}}
 .iq-option.is-selected{border-color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1))}
 .iq-option-index{padding-top:1px;color:var(--ink-3,#7b8494);font:600 11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}
 .iq-option-indicator{position:relative;width:16px;height:16px;margin-top:1px;border:1.5px solid var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff)}
@@ -178,7 +178,7 @@ function initInteractiveQuestions() {
 .iq-other-row{min-width:0;margin-top:12px}
 .iq-other-label{display:flex;align-items:center;gap:6px;margin-bottom:6px;color:var(--ink-2,#455166);font-size:11px;font-weight:600}
 .iq-optional{color:var(--ink-3,#7b8494);font-weight:400}
-.iq-editor{display:block;width:100%;min-width:0;min-height:42px;margin:0;padding:10px 12px;border:1px solid var(--line,#e5e7eb);border-radius:10px;outline:0;background:var(--surface-soft,#f3f5f9);color:var(--ink,#172033);font:inherit;font-size:14px;line-height:1.5;transition:border-color .15s ease,box-shadow .15s ease}
+.iq-editor{display:block;width:100%;min-width:0;min-height:42px;margin:0;padding:10px 12px;border:1px solid var(--line,#e5e7eb);border-radius:10px;outline:0;background:var(--surface-soft,#f3f5f9);color:var(--ink,#172033);font:inherit;font-size:13px;line-height:1.5;transition:border-color .15s ease,box-shadow .15s ease}
 .iq-editor::placeholder{color:var(--ink-3,#7b8494);opacity:1}
 .iq-editor:focus{border-color:var(--accent,#4f63eb);box-shadow:0 0 0 3px var(--accent-soft,rgba(79,99,235,.1))}
 textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
@@ -188,10 +188,10 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .iq-footer-nav,.iq-footer-actions{display:flex;align-items:center;gap:8px;min-width:0}
 .iq-progress{flex:none;color:var(--ink-3,#7b8494);font-size:11px;line-height:1.4;white-space:nowrap}
 .iq-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;max-width:100%;padding:8px 12px;border:1px solid var(--line,#e5e7eb);border-radius:9px;background:var(--surface-soft,#f3f5f9);color:var(--ink-2,#455166);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-btn:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}
+@media (hover: hover) and (pointer: fine){.iq-btn:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}}
 .iq-btn:disabled{cursor:not-allowed;opacity:.55}
 .iq-btn-primary{border-color:var(--accent,#4f63eb);background:var(--accent,#4f63eb);color:var(--surface,#fff)}
-.iq-btn-primary:hover:not(:disabled){border-color:var(--accent,#4f63eb);background:var(--accent,#4f63eb);color:var(--surface,#fff);filter:brightness(.97)}
+@media (hover: hover) and (pointer: fine){.iq-btn-primary:hover:not(:disabled){border-color:var(--accent,#4f63eb);background:var(--accent,#4f63eb);color:var(--surface,#fff);filter:brightness(.97)}}
 .iq-btn-skip{padding-right:10px;padding-left:10px;background:transparent;color:var(--ink-3,#7b8494)}
 .iq-spinner{display:none;width:13px;height:13px;flex:0 0 13px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:iq-spin .72s linear infinite}
 .iq-btn.is-loading .iq-spinner{display:inline-block}
@@ -202,7 +202,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .iq-subagent-origin[hidden]{display:none!important}
 .iq-subagent-origin>span{min-width:0;overflow-wrap:anywhere}
 .iq-subagent-jump{flex:none;display:inline-flex;align-items:center;min-height:26px;padding:3px 9px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 32%,var(--line,#e5e7eb));border-radius:7px;background:transparent;color:var(--accent,#4f63eb);font-family:inherit;font-size:11px;font-weight:600;line-height:1.2;cursor:pointer;transition:background-color .15s ease,color .15s ease}
-.iq-subagent-jump:hover:not(:disabled){background:color-mix(in srgb,var(--accent,#4f63eb) 10%,transparent)}
+@media (hover: hover) and (pointer: fine){.iq-subagent-jump:hover:not(:disabled){background:color-mix(in srgb,var(--accent,#4f63eb) 10%,transparent)}}
 .iq-subagent-jump:disabled{cursor:not-allowed;opacity:.55}
 /* 侧栏多引擎重叠图标栈：纯 transform/opacity 层叠，静态呈现、不做模糊与动画；颜色沿用主题变量，明暗主题自动适配。 */
 .engine-icon-stack{display:inline-flex;align-items:center;position:relative;width:15px;height:15px;flex:none;vertical-align:middle}
@@ -212,7 +212,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .engine-stack-item:last-child{transform:none}
 /* 暂搁徽标：柔和灰底胶囊，点击一键取消暂搁。 */
 .snooze-pill{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 7px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle;cursor:pointer;transition:background-color .15s ease,color .15s ease}
-.snooze-pill:hover{color:var(--ink-2,#455166);border-color:var(--line-strong,rgba(15,23,42,.14))}
+@media (hover: hover) and (pointer: fine){.snooze-pill:hover{color:var(--ink-2,#455166);border-color:var(--line-strong,rgba(15,23,42,.14))}}
 /* 折叠文件夹下保留的当前活跃会话行：仅非选中行使用轻提示，绝不覆盖 static/app.css 的 is-active 主色样式。 */
 .thread-row.is-collapsed-active:not(.is-active){box-shadow:0 0 0 1px color-mix(in srgb,var(--accent,#4f63eb) 20%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--accent,#4f63eb) 5%,var(--surface,#fff))}
 /* 暂搁中的会话行保持副信息可见，让取消暂搁入口始终可达。 */
@@ -234,7 +234,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   .iq-option{gap:8px;padding:10px;min-height:44px}
   .iq-option-text{font-size:13.5px}
   .iq-other-row{margin-top:10px}
-  .iq-other-row input,.iq-other-row textarea,.iq-editor{font-size:16px;min-height:44px}
+  .iq-other-row input,.iq-other-row textarea,.iq-editor{font-size:13px;min-height:44px}
   textarea.iq-editor{min-height:80px}
   .iq-footer{align-items:stretch;flex-direction:column;gap:9px;margin-top:10px;padding-top:10px}
   .iq-footer-nav{width:100%;justify-content:space-between}
@@ -300,12 +300,15 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .iq-locator-label{flex:none;color:var(--ink-2,#455166)}
 .iq-locator-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-3,#7b8494);font-weight:400}
 .iq-locator-btn{flex:none;display:inline-flex;align-items:center;gap:4px;min-height:30px;padding:4px 10px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 32%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--accent,#4f63eb) 8%,var(--surface,#fff));color:var(--accent,#4f63eb);font-family:inherit;font-size:11.5px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,color .15s ease,transform .15s ease}
-.iq-locator-btn:hover{background:color-mix(in srgb,var(--accent,#4f63eb) 14%,var(--surface,#fff))}
+@media (hover: hover) and (pointer: fine){.iq-locator-btn:hover{background:color-mix(in srgb,var(--accent,#4f63eb) 14%,var(--surface,#fff))}}
 .iq-locator-btn:focus-visible{outline:2px solid var(--accent,#4f63eb);outline-offset:2px}
-@media (max-width:760px){.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-hint{display:none}.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-editor{font-size:16px;min-height:38px;padding:7px 10px}.inline-question-card .iq-footer{flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:7px}.inline-question-card .iq-footer-nav{flex:1 1 100%;justify-content:space-between}.inline-question-card .iq-footer-actions{flex:1 1 100%;justify-content:space-between;min-width:0}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
+@media (max-width:760px){.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-hint{display:none}.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-editor{font-size:13px;min-height:38px;padding:7px 10px}.inline-question-card .iq-footer{flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:7px}.inline-question-card .iq-footer-nav{flex:1 1 100%;justify-content:space-between}.inline-question-card .iq-footer-actions{flex:1 1 100%;justify-content:space-between;min-width:0}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
 @media (pointer:coarse){.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
 @media (max-width:420px){.iq-dock.iq-locator{gap:6px;padding:5px 8px;font-size:11.5px}.iq-locator-btn{padding:4px 8px;font-size:11px}.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-head{flex-wrap:nowrap}.inline-question-card .iq-inline-hint{display:none}}
 @media (prefers-reduced-motion:reduce){.inline-question-card,.inline-question-card *,.iq-dock.iq-locator,.iq-dock.iq-locator *{animation:none!important;transition:none!important}.iq-spinner{border-right-color:currentColor}}
+/* 框内字号智能分端自适应：桌面 13px、非苹果触屏 13.5px、苹果触屏文本输入 16px 防放大。 */
+@media (pointer: coarse){:root:not(.is-apple-touch) :is(.iq-other-row input,.iq-other-row textarea,.iq-editor,.inline-question-card .iq-editor){font-size:13.5px !important}}
+:root.is-apple-touch :is(.iq-other-row input,.iq-other-row textarea,.iq-editor,.inline-question-card .iq-editor){font-size:16px !important}
 `;
     // app.css 当前完整提供 .inline-question-card / .iq-dock.iq-locator，
     // 但不提供 .iq-option 等基础样式：正常只注入基础层，绝不覆盖外链内联层。

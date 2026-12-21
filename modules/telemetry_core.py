@@ -49,6 +49,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "muse-spark-1.2": (1.25, 0.15, 4.25),
     "muse-wonder": (3.50, 0.40, 14.00),
     "deepseek-v4.1-flash": (0.14, 0.02, 0.28),
+    "deepseek-v4.1": (0.14, 0.02, 0.28),
     # DeepSeek 官方模型参考单价（输入 / 缓存命中 / 输出，每百万 token）。
     "deepseek-v4-pro": (0.55, 0.055, 2.20),
     "deepseek-v4-flash": (0.14, 0.014, 0.28),
@@ -82,6 +83,10 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "gemini-4-carbon-high": (4.0, 0.20, 20.0),
     "gemini-4-carbon": (4.0, 0.20, 20.0),
     "gemini-4-argon": (4.0, 0.20, 20.0),
+    # 原生 Orchestrator 别名分别对齐 Carbon / Neon / Argon 的 Gemini 4 费率。
+    "gemini-pro-orchestrator": (4.0, 0.20, 20.0),
+    "gemini-pro-orchestrator-neon": (3.0, 0.15, 15.0),
+    "gemini-pro-orchestrator-argon": (4.0, 0.20, 20.0),
     "hy4flash-free": (0.0, 0.0, 0.0),  # 免费模型，已知零费率。
     "gemini-4-neon": (3, 0.15, 15),
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),
@@ -365,7 +370,7 @@ def estimate_text_tokens(text: str) -> int:
 
 
 _DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
-_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$")
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:minimal|low|medium|high|xhigh|max|ultra)$")
 
 
 @functools.lru_cache(maxsize=1024)
@@ -441,7 +446,7 @@ def estimate_model_usage_cost_usd(
     if not isinstance(model_usage, dict) or not model_usage:
         return 0.0, False, []
     total_cost = 0.0
-    any_known = False
+    all_known = True
     breakdown: list[dict[str, Any]] = []
     for mname, stat in model_usage.items():
         if not isinstance(mname, str) or not isinstance(stat, dict):
@@ -456,10 +461,13 @@ def estimate_model_usage_cost_usd(
         if inp <= 0 and out <= 0 and cache <= 0:
             continue
         rates = resolve_model_rates(engine, mname, multiplier)
-        cost = estimate_turn_cost_usd(engine, mname, inp, cache, out, multiplier) if rates['pricing_known'] else 0.0
-        if rates['pricing_known']:
-            any_known = True
+        known = bool(rates['pricing_known'])
+        cost = estimate_turn_cost_usd(engine, mname, inp, cache, out, multiplier) if known else 0.0
+        if known:
             total_cost += cost
+        else:
+            # 任一 SKU 缺少单价时不得把漏算后的合计谎报为已知成本，交由调用方回退主模型费率或标记未知。
+            all_known = False
         breakdown.append({
             'model': mname.strip(),
             'input_tokens': inp,
@@ -467,10 +475,10 @@ def estimate_model_usage_cost_usd(
             'output_tokens': out,
             'tokens': inp + out,
             'cost_usd': cost,
-            'cost_known': bool(rates['pricing_known']),
+            'cost_known': known,
             'pricing': rates,
         })
-    return round(total_cost, 6), any_known, breakdown
+    return round(total_cost, 6), bool(breakdown) and all_known, breakdown
 
 
 def _split(total, weights):
@@ -523,6 +531,10 @@ def build_stage_metrics(engine, model, user_prompt='', final_prompt='', content=
     if mu_breakdown and mu_known and (len(mu_breakdown) > 1 or not rates['pricing_known']):
         cost = mu_cost
         cost_known = True
+    elif mu_breakdown and not mu_known:
+        # 多模型用量中存在无法匹配单价的 SKU：回退主模型费率估算，但不谎报为精确已知成本。
+        cost = estimate_turn_cost_usd(engine, model, inputs, cache, outputs, multiplier)
+        cost_known = False
     else:
         cost = estimate_turn_cost_usd(engine, model, inputs, cache, outputs, multiplier)
         cost_known = bool(rates['pricing_known'])

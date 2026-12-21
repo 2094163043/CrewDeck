@@ -203,6 +203,7 @@ function initTailAIEventsConnectors() {
 .ec-label{display:block;margin:0 0 6px;color:var(--ink-2,#455166);font-size:12px;font-weight:650;line-height:1.4}
 .ec-hint{margin:6px 0 0;color:var(--ink-3,#7b8494);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 .ec-input,.ec-select,.ec-textarea{display:block;width:100%;min-width:0;min-height:38px;margin:0;padding:8px 11px;border:1px solid var(--line,#e5e7eb);border-radius:9px;outline:0;background:var(--surface-soft,#f3f5f9);color:var(--ink,#172033);font-family:inherit;font-size:12.5px;line-height:1.45}
+.ec-root input,.ec-root textarea,.ec-root select{font-size:13px}
 .ec-textarea{min-height:88px;resize:vertical;overflow-wrap:anywhere}
 .ec-input::placeholder,.ec-textarea::placeholder{color:var(--ink-3,#7b8494);opacity:1}
 .ec-input:focus,.ec-select:focus,.ec-textarea:focus{border-color:var(--accent,#4f63eb);box-shadow:0 0 0 3px var(--accent-soft,rgba(79,99,235,.1))}
@@ -265,16 +266,18 @@ function initTailAIEventsConnectors() {
 .ec-secret-note{margin:4px 0 0;font-size:11px;color:var(--ink-3,#7b8494);line-height:1.5;overflow-wrap:anywhere}
 .ec-divider{height:1px;margin:16px 0;background:var(--line,#e5e7eb)}
 .ec-readonly-note{margin:0 0 10px;padding:8px 11px;border:1px dashed var(--line,#e5e7eb);border-radius:9px;font-size:11px;color:var(--ink-3,#7b8494);line-height:1.6;overflow-wrap:anywhere}
-/* ===== 手机窄屏：底部抽屉 + 输入字号 16px 防 iOS 聚焦放大 ===== */
+/* ===== 手机窄屏：底部抽屉；输入字号由智能分端规则控制 ===== */
 @media (max-width:640px){
   .ec-mask{align-items:flex-end;padding:0}
   .ec-modal{max-width:100%;max-height:90vh;border:0;border-radius:16px 16px 0 0}
   .ec-head{padding:13px 14px 10px}
   .ec-modal-body{padding:10px 14px}
-  .ec-root input,.ec-root textarea,.ec-root select{font-size:16px}
   .ec-btn,.ec-tab-btn{min-height:42px}
   .ec-form-grid{grid-template-columns:1fr}
 }
+/* 非苹果触屏文本输入 13.5px；仅苹果触屏保留 16px 防止 Safari 聚焦自动放大（下拉框不强制 16px）。 */
+@media (pointer:coarse){:root:not(.is-apple-touch) .ec-root :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:13.5px}}
+:root.is-apple-touch .ec-root :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:16px}
 @media (pointer:coarse){.ec-btn,.ec-tab-btn{min-height:44px}}
 /* 减少动态效果时关闭过渡与弹簧动画，状态变化仍以文字与颜色明确表达（全部样式零毛玻璃滤镜）。 */
 @media (prefers-reduced-motion:reduce){
@@ -1218,7 +1221,7 @@ function initTailAIEventsConnectors() {
     });
   }
 
-  function switchTab(key) {
+  function switchTab(key, immediate) {
     if (!(key in TAB_INDEX)) return;
     const viewport = state.viewport;
     const previous = state.panes[state.activeTab];
@@ -1243,7 +1246,8 @@ function initTailAIEventsConnectors() {
       }
     });
     // 非活动页签高度归零，活动页签以真实内容决定视口高度；过渡仅动画显式高度。
-    if (viewport && previous && next && previous !== next) {
+    // 首次打开弹层时直接落位，避免底部抽屉在入场阶段因高度过渡整体上移导致页签点击漂移。
+    if (viewport && previous && next && previous !== next && !immediate) {
       const toHeight = next.getBoundingClientRect().height;
       let reduced = false;
       try { reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) { /* 默认动画 */ }
@@ -1351,7 +1355,8 @@ function initTailAIEventsConnectors() {
   }
 
   function afterSheetOpen(tab) {
-    switchTab(tab);
+    // 首次定位页签不播放高度过渡，确保弹层入场后布局立即稳定。
+    switchTab(tab, true);
     // 打开即拉取数据；失败时在弹层内给出可读错误而不是静默。
     Promise.all([loadTriggers(true), loadRuns()])
       .then(() => { if (tab === 'connectors') return loadSecrets(); })

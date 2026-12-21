@@ -1234,3 +1234,113 @@ async def test_new_progress_resets_silence_timer_and_clears_warning():
     warnings = [snapshot for snapshot in seen if snapshot.get('state') == 'warning']
     # 预警被新进展清除后计时已重置，第二次预警的静默时长从零重新起算。
     assert len(warnings) >= 2 and warnings[-1]['idle_sec'] <= warnings[0]['idle_sec'] + 1
+
+
+@async_test
+async def test_agy_usage_update_collects_flat_and_nested_tokens_idempotently():
+    """usage_update 同时兼容顶层平铺与 usage 子字典 token，并按同一 prompt 快照差值更新。"""
+    acc = StreamTurnAccumulator('agy')
+    conn = ScriptedConn()
+    runner = _direct_agy_runner(conn, acc)
+    future = asyncio.get_running_loop().create_future()
+    runner._active_prompt = 1
+    runner._prompt_futures[1] = future
+    try:
+        await runner.handle_session_update(dict(
+            sessionUpdate='usage_update', used=100, size=4096,
+            inputTokens=10, cachedReadTokens=4, outputTokens=3, thoughtTokens=1, totalTokens=17), {})
+        assert acc.context_window == 4096
+        assert (acc.input_tokens, acc.cached_tokens, acc.output_tokens, acc.reasoning_tokens) == (14, 4, 3, 1)
+        # 同一 prompt 的后续通知只累加增量，不重复叠加已有快照。
+        await runner.handle_session_update(dict(
+            sessionUpdate='usage_update', usage=dict(
+                inputTokens=20, cachedReadTokens=4, outputTokens=5, thoughtTokens=1, totalTokens=29)), {})
+        assert (acc.input_tokens, acc.cached_tokens, acc.output_tokens, acc.reasoning_tokens) == (24, 4, 5, 1)
+        # 只有 totalTokens 的回执不得写入全 0 精确步。
+        before_steps = len(acc.api_steps)
+        await runner.handle_session_update(dict(
+            sessionUpdate='usage_update', totalTokens=999), {})
+        assert len(acc.api_steps) == before_steps and acc.input_tokens == 24
+    finally:
+        future.cancel()
+
+
+@async_test
+async def test_agy_steer_late_usage_update_binds_old_prompt_and_dedupes_handoff():
+    """steer 后旧 prompt 未结束前到达的 usage_update 仍归旧 prompt，且与回执幂等去重。"""
+    conn = ScriptedConn()
+    acc = StreamTurnAccumulator('agy')
+    runner = _direct_agy_runner(conn, acc)
+    control = TurnControl('turn', 'agy-acp', lambda _: None)
+    task = asyncio.create_task(runner.run_turn('hold', control=control))
+    try:
+        await _wait_until(lambda: len(conn.sent) == 1)
+        control.submit('append', 'append', [])
+        await _wait_until(lambda: len(conn.prompts) == 1 and runner._active_prompt == 2)
+        # 旧 prompt(1) 仍在途：晚到 usage_update 必须绑定旧 prompt，而不是已被改写的新 active prompt(2)。
+        conn.queue.append(dict(method='session/update', params=dict(
+            sessionId=conn.session_id,
+            update=dict(sessionUpdate='usage_update', inputTokens=10, cachedReadTokens=2,
+                        outputTokens=3, thoughtTokens=1, totalTokens=15))))
+        await _wait_until(lambda: acc.output_tokens == 3)
+        # 旧 prompt 回执携带相同用量：同一 prompt_id 幂等差值更新，不重复计费。
+        conn.queue.append(dict(id=1, result=dict(
+            stopReason='end_turn', usage=dict(inputTokens=10, cachedReadTokens=2, outputTokens=3,
+                                              thoughtTokens=1, totalTokens=15))))
+        await _wait_until(lambda: control.items['append']['status'] == 'accepted')
+        conn.queue.append(dict(id=2, result=dict(
+            stopReason='end_turn', usage=dict(inputTokens=20, cachedReadTokens=2, outputTokens=4,
+                                              thoughtTokens=1, totalTokens=26))))
+        assert await task == (0, '')
+        assert [(step['input_tokens'], step['cached_tokens'], step['output_tokens'], step['reasoning_tokens'])
+                for step in acc.api_steps] == [(12, 2, 3, 1), (22, 2, 4, 1)]
+        assert (acc.input_tokens, acc.cached_tokens, acc.output_tokens, acc.reasoning_tokens) == (34, 4, 7, 2)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runner.close()
+
+
+def test_agy_usage_parsing_robustness_and_anonymous_steps():
+    """数值解析兼容整数 float/带空白字符串，排除 bool/负数；缺省 step_index 不互相污染。"""
+    acc = StreamTurnAccumulator('agy')
+    acc._agy_usage(dict(input_tokens=123.0, output_tokens=' 45 ', cache_read_tokens=True,
+                        thinking_tokens=-5, total_tokens='200'), 1)
+    assert (acc.input_tokens, acc.output_tokens, acc.cached_tokens, acc.reasoning_tokens) == (123, 45, 0, 0)
+
+    total_only = StreamTurnAccumulator('agy')
+    total_only._agy_usage(dict(total_tokens=500), 1)
+    assert not total_only.api_steps and not total_only.saw_exact_usage and total_only.input_tokens == 0
+
+    anonymous = StreamTurnAccumulator('agy')
+    anonymous._agy_usage(dict(input_tokens=100, output_tokens=10), None)
+    anonymous._agy_usage(dict(input_tokens=50, output_tokens=5), None)
+    assert (anonymous.input_tokens, anonymous.output_tokens, len(anonymous.api_steps)) == (150, 15, 2)
+
+    native = StreamTurnAccumulator('agy')
+    native.feed_line(json.dumps({'event': 'step_update', 'step_update': {
+        'step_type': 'agent_response', 'usage': {'input_tokens': 70, 'output_tokens': 7}}}))
+    native.feed_line(json.dumps({'event': 'step_update', 'step_update': {
+        'step_type': 'agent_response', 'usage': {'input_tokens': 30, 'output_tokens': 3}}}))
+    assert (native.input_tokens, native.output_tokens, len(native.api_steps)) == (100, 10, 2)
+
+
+@async_test
+async def test_acp_runtime_usage_update_forwards_flat_token_fields():
+    """公共 ACP 运行时将顶层平铺 token 字段透传给下游 on_usage_update。"""
+    from modules.acp_runtime import AcpSessionRunner
+    seen = []
+
+    class Recorder(AcpSessionRunner):
+        async def on_usage_update(self, usage, update):
+            seen.append(dict(usage))
+
+    runner = Recorder(ScriptedConn(), AcpSessionOptions(workspace='/tmp'))
+    await runner.handle_session_update(dict(
+        sessionUpdate='usage_update', used=5, size=10, inputTokens=7, outputTokens=3,
+        cachedReadTokens=2, thoughtTokens=1, totalTokens=13), {})
+    assert seen == [dict(used=5, size=10, inputTokens=7, outputTokens=3,
+                         cachedReadTokens=2, thoughtTokens=1, totalTokens=13)]
+    await runner.handle_session_update(dict(sessionUpdate='usage', inputTokens=4, outputTokens=2), {})
+    assert seen[-1] == dict(inputTokens=4, outputTokens=2)

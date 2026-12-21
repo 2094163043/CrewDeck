@@ -19,11 +19,11 @@ for (const name of ['subscribeWebPush', 'unsubscribeWebPush', 'removePushSubscri
   assert.match(shell, new RegExp(`function ${name}\\s*\\(`), `B1 缺少 ${name}`);
   assert.match(settings, new RegExp(`typeof ${name}\\s*(?:!==|===)\\s*'function'`), `UI 应安全访问 ${name}`);
 }
-const general = settings.slice(settings.indexOf("default:return `<div class=\"setting-group-label\">界面显示"), settings.indexOf('<div class="setting-group-label">CLI 监控与辅助'));
+const general = settings.slice(settings.indexOf("default:return `"), settings.indexOf('<div class="setting-group-label">CLI 监控与辅助'));
 const inputSection = general.indexOf('输入方式');
 assert.ok(inputSection > 0, '通用设置缺少输入方式分区');
 assert.ok(general.indexOf('按 Enter 发送消息', inputSection) > inputSection, '通用设置缺少按 Enter 发送消息');
-assert.match(general, /settingToggle\('按 Enter 发送消息'[\s\S]*?<\/div>\s*$/, '通用页应在输入方式设置后结束');
+assert.match(general, /settingToggle\('按 Enter 发送消息'[\s\S]*?settingChoice\('待办发送后切换对话'[\s\S]*?\)}<\/div>/, '输入方式分区应在待办切换选择后结束');
 assert.doesNotMatch(general, /页面内完成提醒|系统桌面通知/, '通用页不得再包含站内/桌面提醒开关');
 assert.doesNotMatch(general, /pushSettingsBlock|imChannelsBlock/, '通用页不得再包含推送或 IM 聊天通道区块');
 const channelsStart = settings.indexOf("case 'channels':");
@@ -34,7 +34,7 @@ assert.match(channels, /页面内完成提醒/, 'channels 页必须包含页面�
 assert.match(channels, /系统桌面通知/, 'channels 页必须包含系统桌面通知开关');
 assert.match(channels, /id="pushSettingsBlock"[\s\S]*?renderPushSettingsBlock\(\)/, 'channels 页必须包含本设备推送块');
 assert.match(channels, /id="imChannelsBlock"[\s\S]*?renderImChannelsBlock/, 'channels 页必须包含 IM 聊天通道块');
-assert.match(settings, /if\(tab==='channels'\)(?:\s*\{\s*)?void refreshPushSettingsBlock\(false\);/, '设置页打开后应异步局部刷新推送块');
+assert.match(settings, /if\(tab==='channels'\)\{[\s\S]*?void refreshPushSettingsBlock\(false\);/, '设置页打开后应异步局部刷新推送块');
 assert.doesNotMatch(settings, /build_app_js|globalThis\[invoke\]/);
 
 // 待办发送后切换对话：通用页「输入方式」组紧跟按 Enter 开关，分段选择默认 Enter。
@@ -58,8 +58,10 @@ for (const char of cssWithoutComments) {
 }
 assert.equal(depth, 0, 'CSS 花括号未配平');
 assert.equal((cssWithoutComments.match(/\{/g) || []).length, (cssWithoutComments.match(/\}/g) || []).length);
-assert.match(cssWithoutComments, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.push-settings-block\s+:is\(input,\s*select\)\s*\{[^}]*font-size:\s*16px\s*!important/, '移动端输入框必须 >=16px');
-assert.match(cssWithoutComments, /\.push-settings-block\s+:is\(input,\s*select\)\s*\{[^}]*font-size:\s*16px;/, '基础输入规则必须 >=16px');
+assert.match(cssWithoutComments, /@media\s*\(max-width:\s*640px\)[\s\S]*?\.push-settings-block\s+:is\(input,\s*select\)\s*\{[^}]*font-size:\s*13px\s*!important/, '移动端输入框桌面基线应为 13px');
+assert.match(cssWithoutComments, /\.push-settings-block\s+:is\(input,\s*select\)\s*\{[^}]*font-size:\s*13px;/, '基础输入规则桌面基线应为 13px');
+assert.match(cssWithoutComments, /@media\s*\(pointer:\s*coarse\)[\s\S]*?:root:not\(\.is-apple-touch\)[\s\S]*?font-size:\s*13\.5px\s*!important/, '非苹果触屏输入应自适应为 13.5px');
+assert.match(cssWithoutComments, /:root\.is-apple-touch[\s\S]*?font-size:\s*16px\s*!important/, '苹果触屏文本输入应固定 16px 防放大');
 assert.match(cssWithoutComments, /@media\s*\(max-width:\s*1180px\)/, '缺少 iPad / 窄屏适配');
 assert.match(cssWithoutComments, /@media\s*\(max-width:\s*380px\)/, '缺少 320px 窄屏适配');
 assert.match(cssWithoutComments, /:root\[data-theme="dark"\]\s+\.push-settings-block/, '缺少暗色主题变量');
@@ -213,7 +215,7 @@ async function waitForPushPost(calls) {
   tablet.api.state.pushConfig = config;
   tablet.api.state.localPushEndpoint = 'https://push.example.test/' + attack;
   const loaded = tablet.api.renderPushSettingsBlock();
-  assert.match(loaded, /id="pushExternalChannels"[^>]* open/);
+  assert.match(loaded, /id="pushExternalChannels"[^>]*class="setting-fold push-external-fold"(?! open)/);
   assert.match(loaded, /id="pushDeviceTitle"/);
   assert.match(loaded, /当前设备/);
   assert.match(loaded, /最近错误：/);
@@ -312,7 +314,7 @@ async function waitForPushPost(calls) {
     loadPushConfig: async () => tablet.api.state.pushConfig,
     savePushSettings: async patch => {tablet.sandbox.lastPatch = patch;return tablet.api.state.pushConfig;},
   });
-  const eventButton = {dataset: {pushEvent: 'dots'}, disabled: false, getAttribute: () => 'true', setAttribute(name, value) {this[name] = value;}, classList: {toggle() {}}};
+  const eventButton = {dataset: {pushEvent: 'dots'}, disabled: false, getAttribute: () => 'true', setAttribute(name, value) {this[name] = value;}, classList: {toggle() {}}, closest: () => null};
   await tablet.api.handlePushSettingsClick(eventButton);
   assert.equal(tablet.sandbox.lastPatch.events.dots, false);
   assert.equal(tablet.api.state.pushConfig.events.dots, false);

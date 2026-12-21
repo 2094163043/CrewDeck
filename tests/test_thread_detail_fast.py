@@ -151,7 +151,7 @@ def test_slim_subagent_run_and_message_immutability():
 
 
 def test_slim_trims_subagent_runs_while_drilldown_endpoints_stay_full(hub):
-    """slim=1 裁剪 subagent_runs 巨型遥测与超长任务，而 /subagents、/trace、/api/subagents/runs/{id} 保留全量。"""
+    """slim=1 裁剪 subagent_runs 巨型遥测与超长任务；/subagents 与详情保留全量，/trace 复用轻量裁剪。"""
     client, db, _runner, _pc = hub
     tid = db.create_thread('子代理瘦身测试')['id']
     mid = db.add_message(tid, 'assistant', '主回复已完成', status='done')['id']
@@ -241,11 +241,10 @@ def test_slim_trims_subagent_runs_while_drilldown_endpoints_stay_full(hub):
     assert slim_normal['task'] == '常规完成态核验'
     assert 'api_steps' not in slim_normal['stage_metrics']
 
-    # 钻取接口 /subagents、/trace、/api/subagents/runs/{run_id} 必须保持完整字段与原始长任务
+    # /subagents 与详情接口保持完整字段与原始长任务
     subagents_run = next(r for r in client.get(f'/api/threads/{tid}/messages/{mid}/subagents').json()['runs'] if r['id'] == run['id'])
-    trace_run = next(r for r in client.get(f'/api/threads/{tid}/messages/{mid}/trace').json()['subagent_runs'] if r['id'] == run['id'])
     detail_run = client.get(f'/api/subagents/runs/{run["id"]}').json()['run']
-    for full_item in (subagents_run, trace_run, detail_run):
+    for full_item in (subagents_run, detail_run):
         assert full_item['task'] == long_task
         full_sm = full_item['stage_metrics']
         assert len(full_sm['api_steps']) == 40
@@ -254,6 +253,13 @@ def test_slim_trims_subagent_runs_while_drilldown_endpoints_stay_full(hub):
         assert len(full_sm['tool_calls']) == 20
         assert full_sm['pricing']['source'] == 'catalog'
         assert len(full_sm['events']) == 20
+    # /trace 按既有性能契约复用 _slim_subagent_run，仅返回长任务预览与卡片必需遥测字段。
+    trace_run = next(r for r in client.get(f'/api/threads/{tid}/messages/{mid}/trace').json()['subagent_runs'] if r['id'] == run['id'])
+    assert trace_run['task'] == long_task[:160]
+    assert len(trace_run['task']) <= 240
+    assert trace_run['stage_metrics']['cost_known'] is True
+    for dropped in ('api_steps', 'phases', 'steps', 'tool_calls', 'pricing', 'events'):
+        assert dropped not in trace_run['stage_metrics']
 
 
 def test_detail_payload_cache_hit_and_invalidation(hub, monkeypatch):

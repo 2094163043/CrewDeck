@@ -37,29 +37,31 @@ def _add_run(db, thread_id, message_id, run_id, status, *, input_tokens=200, out
     return run
 
 
-def test_thread_token_split_excludes_failed_subagents(tmp_path):
+def test_thread_token_split_counts_effective_failed_usage(tmp_path):
     db = HubDatabase(tmp_path / "split.db")
     try:
         thread = db.create_thread("主/子拆分", preferred_engine=PROVIDER, preferred_model=MODEL)
         tid = thread["id"]
         done = _add_message(db, tid, "done", input_tokens=100, output_tokens=50, cost_usd=0.1)
         _add_message(db, tid, "cancelled", input_tokens=30, output_tokens=20, cost_usd=0.2)
-        # 失败主消息不得计入主模型口径。
+        # 有 Token 的失败主消息照实计入主模型口径，0 消耗纯启动失败排除。
         _add_message(db, tid, "error", input_tokens=999, output_tokens=999, cost_usd=99.0)
         _add_message(db, tid, "failed", input_tokens=888, output_tokens=888, cost_usd=88.0)
+        _add_message(db, tid, "error", input_tokens=0, output_tokens=0, cost_usd=0.0)
 
         _add_run(db, tid, done["id"], "split-ok", "done", input_tokens=200, output_tokens=100, cost_usd=0.4)
         _add_run(db, tid, done["id"], "split-running", "running", input_tokens=10, output_tokens=5, cost_usd=0.02)
         _add_run(db, tid, done["id"], "split-zero", "done", input_tokens=0, output_tokens=0, cost_usd=0.0)
         _add_run(db, tid, done["id"], "split-error", "error", input_tokens=700, output_tokens=300, cost_usd=7.0)
         _add_run(db, tid, done["id"], "split-failed", "Failed", input_tokens=800, output_tokens=400, cost_usd=8.0)
+        _add_run(db, tid, done["id"], "split-zero-failed", "error", input_tokens=0, output_tokens=0, cost_usd=0.0)
 
-        expected_main_tokens = 150 + 50
-        expected_main_cost = pytest.approx(0.3)
-        expected_sub_tokens = 300 + 15
-        expected_sub_cost = pytest.approx(0.42)
-        # 仅非失败且有 token 或费用计入有效子代理数量。
-        expected_sub_count = 2
+        expected_main_tokens = 150 + 50 + 1998 + 1776
+        expected_main_cost = pytest.approx(0.1 + 0.2 + 99.0 + 88.0)
+        expected_sub_tokens = 300 + 15 + 1000 + 1200
+        expected_sub_cost = pytest.approx(0.4 + 0.02 + 7.0 + 8.0)
+        # 有 token 或费用（含有效失败）计入有效子代理数量，0 消耗排除。
+        expected_sub_count = 4
 
         detail = db.get_thread(tid)
         assert detail["main_tokens"] == expected_main_tokens
@@ -170,7 +172,9 @@ def test_thread_queries_use_subagent_runs_index(tmp_path):
                 "EXPLAIN QUERY PLAN " + db._thread_query + " WHERE t.id = ?", ("missing",))]
         for plan in (list_plan, thread_plan):
             joined = "\n".join(plan)
-            assert "idx_subagent_runs_msg" in joined, joined
+            # W1 新增 idx_subagent_runs_thread_status 后查询计划可优先选用该线程状态索引。
+            assert ("idx_subagent_runs_thread_status" in joined
+                    or "idx_subagent_runs_msg" in joined), joined
             assert "SEARCH TABLE subagent_runs" in joined, joined
             assert "SCAN TABLE subagent_runs" not in joined, joined
             assert "SCAN subagent_runs" not in joined, joined

@@ -1962,6 +1962,19 @@ class AcpSessionRunner:
             usage = update.get('usage') or update.get('tokenUsage')
             if not isinstance(usage, dict):
                 usage = {key: update[key] for key in ('used', 'size', 'tokenUsage') if key in update}
+            # AGY 可能把 token 统计平铺在 update 顶层；兼容并透传给下游累加器。
+            flat_tokens = {
+                key: update[key] for key in (
+                    'inputTokens', 'outputTokens', 'cachedReadTokens', 'thoughtTokens', 'totalTokens',
+                    'input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'total_tokens',
+                ) if key in update
+            }
+            if flat_tokens:
+                if isinstance(usage, dict):
+                    for key, value in flat_tokens.items():
+                        usage.setdefault(key, value)
+                else:
+                    usage = flat_tokens
             if usage:
                 self.last_usage = dict(usage)
                 await self._hook('on_usage_update', usage, update)
@@ -2024,6 +2037,17 @@ class AcpSessionRunner:
         self._steer_items[new] = item
         self._superseded_keys.add(old)
         self._active_prompt = new
+
+    def current_usage_prompt(self):
+        """返回当前应归属 token 用量的 prompt 标识。
+
+        steer 登记后 _active_prompt 会立即指向新 prompt，但旧 prompt 尚未结束前
+        到达的 usage_update 仍属于旧 prompt；因此优先取最早未完成的 prompt。
+        """
+        for key, future in self._prompt_futures.items():
+            if not future.done():
+                return key
+        return self._active_prompt
 
     def _discard_prompt(self, key):
         self.pending.pop(key, None)

@@ -37,7 +37,10 @@ function initUxEnhancements() {
     style.textContent = `
 .ux-palette-mask{box-sizing:border-box;position:fixed;inset:var(--visual-top,0px) 0 auto;z-index:9998;height:var(--visual-height,100dvh);background:rgba(10,12,18,.48);display:flex;align-items:flex-start;justify-content:center;padding-top:min(12vh,calc(var(--visual-height,100dvh) * .12));padding-bottom:env(safe-area-inset-bottom)}
 .ux-palette{box-sizing:border-box;width:min(620px,92vw);max-height:min(66vh,calc(var(--visual-height,100dvh) - min(12vh,calc(var(--visual-height,100dvh) * .12)) - 12px - env(safe-area-inset-bottom)));display:flex;flex-direction:column;min-height:0;background:var(--bg,#fff);color:var(--ink,#111);border:1px solid var(--line,#e5e7eb);border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,.28);overflow:hidden}
-.ux-palette-inp{width:100%;border:0;outline:0;background:transparent;color:inherit;font-size:16px;padding:15px 16px;border-bottom:1px solid var(--line,#eee)}
+.ux-palette-inp{width:100%;border:0;outline:0;background:transparent;color:inherit;font-size:14px;padding:15px 16px;border-bottom:1px solid var(--line,#eee)}
+/* 智能分端自适应：非苹果触屏 13.5px，仅苹果触屏保留 16px 防止 Safari 聚焦自动放大。 */
+@media (pointer:coarse){:root:not(.is-apple-touch) .ux-palette-inp{font-size:13.5px}}
+:root.is-apple-touch .ux-palette-inp{font-size:16px}
 .ux-palette-list{flex:1 1 auto;min-height:0;overflow:auto;padding:6px}
 .ux-palette-group{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3,#8b8f96);padding:8px 10px 4px}
 /* 基础 transition 不含 transform：触屏下完全不依赖缩放动画。 */

@@ -2,6 +2,30 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## [v1.4.2] - 2026-12-21
+
+### Full-stack performance optimizations
+
+- **Storage and query indexes**: SQLite composite indexes accelerate message and subagent run queries, a read-only connection pool serves read paths, and subagent run blobs larger than 4 KB are transparently compressed with zlib.
+- **Cross-process setting cache**: setting cache entries are invalidated by version across processes so changes propagate promptly without stale reads.
+- **Streaming persistence and rendering**: streaming progress persistence is throttled, and frontend rendering optimizations reduce redundant work during live updates.
+
+### Usage analytics & live billing accuracy
+
+- **Failed-turn usage inclusion**: failed turns with real token or cost consumption are now included in usage analytics while zero-usage startup failures remain excluded.
+- **Live streaming usage snapshots**: streaming runs persist live token and cost snapshots every second and broadcast usage updates across clients.
+- **UTC+8 daily analytics**: daily and per-account usage analytics align strictly to UTC+8 calendar days with per-account matching.
+
+### IM channels UX & adaptive typography
+
+- **Simplified IM channel setup**: IM channel configuration no longer exposes engine jargon, and per-instance routing is collapsible while defaulting to the active web workspace settings.
+- **Unified custom selects**: settings and overlays share consistent 13px custom select dropdowns.
+- **Adaptive input typography**: input font sizing adapts across desktop, touch, and iOS viewports.
+
+### Six clients synced to v1.4.2
+
+- **v1.4.2 client rollout**: Windows, macOS, Linux, Android (`versionCode` 1040299), iOS (build 9), and HarmonyOS (`versionCode` 1040299) manifests, native bridges, release defaults, and docs are aligned to v1.4.2.
+
 ## [v1.4.1] - 2026-12-20
 
 ### Conversation-level token & cost split

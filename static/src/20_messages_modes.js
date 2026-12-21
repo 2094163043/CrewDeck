@@ -2799,7 +2799,7 @@
     const liveStatusHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ, view);
     const renderedProse = proseHtml ?? renderMarkdown(body,msg.id);
     const emptyBody = !String(body || '').trim() && (proseHtml === undefined || String(proseHtml || '') === '');
-    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">${ICONS.retry}<span>接着继续</span></button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
+    const html=`<article class="turn-assistant${msg.status==='streaming'?' is-streaming':''}" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">${ICONS.retry}<span>接着继续</span></button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
     // 完成且思考块处于展开态时自动翻译；请求内部按译文缓存与中文占比去重。
     if (shouldAutoTranslateOpen(msg, scope, view, context)) maybeAutoTranslateThink(msg,view);
     return html;
@@ -3427,7 +3427,8 @@
     }
     // 必须按全部子节点计数，合法 span.mc-tok 不能被元素计数漏删。
     while (node.childNodes.length > nodeIdx) { if (selectionProtects(node.lastChild)) break; node.lastChild.remove(); }
-    if(traceFollow)node.scrollTop=node.scrollHeight;
+    // 贴底写入超大值由浏览器自动钳制到最大滚动位置，避免写后回读 scrollHeight 触发强制同步布局。
+    if(traceFollow)node.scrollTop=1e9;
   }
   // 记录待回答卡片节点与焦点，重绘前后复用原节点，避免草稿丢失或输入焦点跳走。
   function captureInlinePendingCardState(root) {
@@ -4221,6 +4222,11 @@
       parts=streamParts(body,msg.id,fast?prev.parts:null);
       if(fast){
         const bodyGrew = body.length > prev.body.length;
+        const stepsAppeared = hasSteps && !prev.hasSteps;
+        // 先判定是否需要贴底，再批量写入 DOM，避免写后读取滚动几何触发强制同步布局。
+        const fastSc = view === mainMessageView ? (view.scroller || $('chatScroll')) : null;
+        const needStickBottom = Boolean(fastSc && follow && !scrollPositioning &&
+          (bodyGrew || planSig !== prev.planSig || thinkSig !== prev.thinkSig || stepsAppeared || toolSig !== prev.toolSig || liveBarSig !== prev.liveBarSig));
         if (bodyGrew) {
           const prose=prev.node.querySelector('[data-prose-idx]'), fresh=document.createElement('template');
           if (prose?.classList?.remove) prose.classList.remove('is-empty');
@@ -4242,13 +4248,13 @@
           while(prose.childNodes.length>offset){if(selectionProtects(prose.lastChild))break;prose.lastChild.remove();}
           Object.assign(prev,{body,parts,stableNodes:prev.stableNodes+promoted});
         }
-        const stepsAppeared = hasSteps && !prev.hasSteps;
+        const planStepsAppeared = stepsAppeared;
         if (planSig !== prev.planSig) {
           updateStreamingStepsSlot(prev.node, msg, plan, `${view.traceScope}_${msg.id}`, view);
           prev.planSig = planSig;
         }
         prev.hasSteps = hasSteps;
-        if (thinkSig !== prev.thinkSig || stepsAppeared) {
+        if (thinkSig !== prev.thinkSig || planStepsAppeared) {
           updateStreamingThinkingSlot(prev.node, msg, parsed, index, view, thinkingContext);
           markStreamingMotion(prev.node);
           prev.thinkSig = thinkSig;
@@ -4279,10 +4285,7 @@
         updateStreamingSubagentStats(prev.node, msg);
         updateStreamingHeadTelemetry(prev.node, msg, view);
         // 正文增量与工具插入同帧落底，不能等下一帧再发现高度变化；已贴底时不再冗余提交。
-        if (view === mainMessageView && follow && !scrollPositioning) {
-          const sc = view.scroller || $('chatScroll');
-          if (sc && effectiveChatBottomGap(sc) > 1) commitScrollBottomNow();
-        }
+        if (needStickBottom) commitScrollBottomNow();
         return;
       }
     }

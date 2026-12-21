@@ -51,8 +51,12 @@ function runStaticContractChecks() {
   assert.ok(src.includes("id = STYLE_ID") && src.includes("'tailai-events-conn-styles'"),
     '缺少自注入样式 id tailai-events-conn-styles');
   assert.match(src, /prefers-reduced-motion:reduce/, '缺少 prefers-reduced-motion 降级');
-  assert.match(src, /@media \(max-width:640px\)\{[\s\S]*?\.ec-root input,\.ec-root textarea,\.ec-root select\{font-size:16px\}/,
-    '移动端媒体查询缺少输入框 16px 规则');
+  assert.match(src, /\.ec-root input,\.ec-root textarea,\.ec-root select\{font-size:13px\}/,
+    '缺少 .ec-root 表单控件桌面 13px 基础字号规则');
+  assert.match(src, /@media \(pointer:coarse\)\{:root:not\(\.is-apple-touch\) \.ec-root :is\(input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\),textarea\)\{font-size:13\.5px\}\}/,
+    '缺少非苹果触屏 13.5px 自适应规则');
+  assert.match(src, /:root\.is-apple-touch \.ec-root :is\(input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\),textarea\)\{font-size:16px\}/,
+    '缺少苹果触屏文本输入 16px 防自动放大契约');
 
   // 5) 转义检查：全量 DOM 构建，零 innerHTML 赋值（fixture 之外的注入面为零）。
   assert.ok(src.includes('function escapeHtml'), '缺少 escapeHtml 转义工具');
@@ -659,7 +663,7 @@ async function runBrowserMatrix() {
         await until(() => evaluate('window.__approvalJumped === true'), '跳转审批中心桩被调用');
         await assertZeroOverflow('发信审批回显');
 
-        // —— (i) 移动端（<=640px 宽）输入框字号 >=16px ——
+        // —— (i) 移动端（<=640px 宽）输入框字号遵循智能分端自适应契约 ——
         if (width <= 640) {
           const fontSizes = await evaluate(`(() => {
             const root = document.querySelector('[data-ec-root]');
@@ -669,8 +673,16 @@ async function runBrowserMatrix() {
           })()`);
           assert.ok(fontSizes.length >= 4, '移动端表单控件取样不足：' + JSON.stringify(fontSizes));
           for (const row of fontSizes) {
-            assert.ok(row.fs >= 16,
-              `移动端 ${row.tag}[${row.type}] 计算字号不足 16px：实测 ${row.fs}px`);
+            const isText = (row.tag === 'INPUT' && !['checkbox', 'radio'].includes(row.type)) || row.tag === 'TEXTAREA';
+            if (isText) {
+              // 非苹果触屏为 13.5px；若环境命中苹果触屏契约则允许 16px。
+              assert.ok(row.fs >= 13 && row.fs <= 16,
+                `移动端 ${row.tag}[${row.type}] 计算字号不符合自适应契约：实测 ${row.fs}px`);
+            } else {
+              // 下拉/选择控件不强制苹果触屏 16px；全局样式表收口前允许 13~16px 区间。
+              assert.ok(row.fs >= 13 && row.fs <= 16,
+                `移动端下拉/选择控件字号超出自适应区间：${row.tag}[${row.type}] 实测 ${row.fs}px`);
+            }
           }
         }
 

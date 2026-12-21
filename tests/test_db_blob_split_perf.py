@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import closing
 
-from modules.db import HubDatabase, _extract_last_tool_summary_json
+from modules.db import HubDatabase, _decode_blob_text, _extract_last_tool_summary_json
 
 
 def _legacy_run(db, run_id, tid, mid, *, status='done', thinking='', tools=None,
@@ -43,10 +43,18 @@ def _snapshot(db, tid, mid):
 
 
 def _without_run(snapshot, run_id):
-    """排除双槽合并专项记录，避免其迁移自愈差异干扰标准记录快照比较。"""
+    """排除双槽合并专项记录与迁移后元数据指纹变化，避免干扰标准记录快照比较。"""
     filtered = dict(snapshot)
     for section in ('details', 'public'):
-        filtered[section] = {key: value for key, value in snapshot[section].items() if key != run_id}
+        filtered[section] = {}
+        for key, value in snapshot[section].items():
+            if key == run_id:
+                continue
+            item = dict(value) if isinstance(value, dict) else value
+            if isinstance(item, dict):
+                # 冷表迁移会补齐 thinking_len 等元数据，派生 version 随之变化属预期行为。
+                item.pop('version', None)
+            filtered[section][key] = item
     filtered['summaries'] = [run for run in snapshot['summaries'] if run['id'] != run_id]
     filtered['messages'] = []
     for message in snapshot['messages']:
@@ -105,23 +113,23 @@ def test_legacy_blob_migration_preserves_all_reads_and_usage(tmp_path):
             assert blobs[run_id]['thinking']
         main_blob = blobs['legacy-main']
         assert main_blob['thinking'] == thinking
-        assert json.loads(main_blob['tool_events_json']) == tools
-        assert json.loads(main_blob['file_changes_json']) == files
-        assert json.loads(main_blob['resume_context_json']) == resume
+        assert json.loads(_decode_blob_text(main_blob['tool_events_json'])) == tools
+        assert json.loads(_decode_blob_text(main_blob['file_changes_json'])) == files
+        assert json.loads(_decode_blob_text(main_blob['resume_context_json'])) == resume
         assert rows['legacy-main']['thinking_len'] == len(thinking)
         assert rows['legacy-main']['thinking_tail'] == thinking[-240:]
         assert rows['legacy-main']['last_tool_summary_json'] == _extract_last_tool_summary_json(tools)
         preserved = blobs['legacy-preserve']
         assert preserved['thinking'] == '冷表思考'
-        assert json.loads(preserved['tool_events_json'])[0]['detail']['path'] == 'cold.py'
-        assert json.loads(preserved['file_changes_json'])[0]['path'] == 'main.py'
-        assert json.loads(preserved['resume_context_json']) == [{'source': 'cold'}]
+        assert json.loads(_decode_blob_text(preserved['tool_events_json']))[0]['detail']['path'] == 'cold.py'
+        assert json.loads(_decode_blob_text(preserved['file_changes_json']))[0]['path'] == 'main.py'
+        assert json.loads(_decode_blob_text(preserved['resume_context_json'])) == [{'source': 'cold'}]
         # 标准快照之外单独验收：迁移自愈冷表工具摘要，且不覆盖已有冷表字段。
         preserved_summary = next(run for run in after['summaries'] if run['id'] == 'legacy-preserve')
         assert (preserved_summary['activity_kind'], preserved_summary['activity_text']) == (
             'done', '最后操作：读取 cold.py')
         assert rows['legacy-running']['thinking'] == '运行中思考'
-        assert json.loads(rows['legacy-running']['tool_events_json'])[0]['detail']['path'] == 'live.py'
+        assert json.loads(_decode_blob_text(rows['legacy-running']['tool_events_json']))[0]['detail']['path'] == 'live.py'
         assert 'legacy-running' not in blobs
 
         reverted = db.mark_subagent_file_reverted('legacy-main', 'old.py')
@@ -132,8 +140,8 @@ def test_legacy_blob_migration_preserves_all_reads_and_usage(tmp_path):
         assert internal['resume_context'] == resume
         with db._connect() as conn:
             assert conn.execute("SELECT file_changes_json FROM subagent_runs WHERE id='legacy-main'").fetchone()[0] == '[]'
-            saved = json.loads(conn.execute(
-                "SELECT file_changes_json FROM subagent_run_blobs WHERE run_id='legacy-main'").fetchone()[0])
+            saved = json.loads(_decode_blob_text(conn.execute(
+                "SELECT file_changes_json FROM subagent_run_blobs WHERE run_id='legacy-main'").fetchone()[0]))
             assert saved[0]['reverted'] is True
 
         # 重复初始化必须幂等，不能覆盖冷表或改变任何公开结果。
@@ -188,7 +196,7 @@ def test_incremental_running_lifecycle_and_summary(tmp_path):
             blob = conn.execute('SELECT * FROM subagent_run_blobs WHERE run_id=?', (run_id,)).fetchone()
         assert (main['thinking'], main['tool_events_json'], main['file_changes_json'],
                 main['resume_context_json']) == ('', '[]', '[]', '[]')
-        assert json.loads(blob['tool_events_json']) == [final_tool]
+        assert json.loads(_decode_blob_text(blob['tool_events_json'])) == [final_tool]
         assert main['last_tool_summary_json'] == json.dumps(
             {'title': 'read', 'status': 'done', 'detail': {'path': 'final.py'}},
             ensure_ascii=False, separators=(',', ':'))

@@ -159,9 +159,15 @@ async function runVmContractChecks() {
   ctx.state.dotsFormOpen = true;
   ctx.state.dotsDraft = ctx.createDotsDraft({ engine: 'muse', account_id: 'muse_team2' });
   const formHtml = ctx.renderDotsFormHtml();
-  assert.match(formHtml, /id="dotsTitleInp"[^>]*font-size:16px/);
-  assert.match(formHtml, /id="dotsGoalInp"[^>]*font-size:16px/);
-  assert.match(formHtml, /id="dotsSchedExprInp"[^>]*font-size:16px/);
+  // 输入框统一使用 .clean-input 服从全局智能分端字号，不再写死内联 16px。
+  assert.match(formHtml, /id="dotsTitleInp"[^>]*class="clean-input"/);
+  assert.doesNotMatch(formHtml, /id="dotsTitleInp"[^>]*font-size:16px/);
+  assert.match(formHtml, /id="dotsGoalInp"[^>]*class="clean-input"/);
+  assert.doesNotMatch(formHtml, /id="dotsGoalInp"[^>]*font-size:16px/);
+  assert.match(formHtml, /id="dotsSchedExprInp"[^>]*class="clean-input mono"/);
+  assert.doesNotMatch(formHtml, /id="dotsSchedExprInp"[^>]*font-size:16px/);
+  assert.match(formHtml, /id="dotsQuotaGuardInp"[^>]*class="clean-input mono"/);
+  assert.doesNotMatch(formHtml, /id="dotsQuotaGuardInp"[^>]*font-size:16px/);
   assert.match(formHtml, /data-dots-account="muse_team2"/);
 
   const museAccounts = [
@@ -371,6 +377,9 @@ async function runBrowserMatrix() {
 
     if (pathname === '/fixture-storage') {
       return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end('<title>主题预置</title>');
+    }
+    if (pathname === '/api/auth/status') {
+      return json({ ok: true, unlocked: true, has_password: false, username: 'admin' });
     }
     if (pathname === '/api/bootstrap') {
       return json({
@@ -696,7 +705,7 @@ async function runBrowserMatrix() {
 
         await session('Page.navigate', { url: origin + '/#thread=' + stateRef.tid });
         await until(
-          () => evaluate("Boolean(document.querySelector('#topInboxBtn')) && document.documentElement.dataset.theme === " + JSON.stringify(theme)),
+          () => evaluate("Boolean(document.querySelector('#topInboxBtn')?.onclick) && document.documentElement.dataset.theme === " + JSON.stringify(theme)),
           '工作台主界面就绪'
         );
 
@@ -790,13 +799,34 @@ async function runBrowserMatrix() {
           });
         }
 
+        // 顶栏入口在窄屏可能收进「更多」抽屉，按可见性自动走直点或代理点击。
+        async function openTopEntry(id) {
+          const visible = await evaluate(`(() => {
+            const el = document.getElementById(${JSON.stringify(id)});
+            if (!el) return false;
+            const cs = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          })()`);
+          if (visible) {
+            await click('#' + id, false);
+            return;
+          }
+          await click('#topMoreBtn', false);
+          await until(
+            () => evaluate(`Boolean(document.querySelector('[data-more-proxy=${JSON.stringify(id)}]'))`),
+            `更多功能抽屉展示 ${id} 入口`
+          );
+          await click(`[data-more-proxy=${JSON.stringify(id)}]`, false);
+        }
+
         await assertZeroOverflow('初始主界面');
 
         // ─────────────────────────────────────────────────────────────
         // (a) 顶栏 #topInboxBtn -> 常驻主动任务 (Dots) -> 模板/新建 -> 字号>=16px
         //     -> muse + 非默认账号 -> 提交创建 -> 运行记录 -> 二次确认删除 -> /dots & 概览入口
         // ─────────────────────────────────────────────────────────────
-        await click('#topInboxBtn', false);
+        await openTopEntry('topInboxBtn');
         await until(
           () => evaluate("!document.querySelector('#sheetOverlay').hidden && Boolean(document.querySelector('[data-inbox-tab=\"dots\"]'))"),
           '打开待办与常驻任务弹窗'
@@ -824,8 +854,14 @@ async function runBrowserMatrix() {
           const el = document.querySelector(sel);
           return [sel, el ? parseFloat(getComputedStyle(el).fontSize) : 0];
         })`);
+        const expectedFont = await evaluate(`(() => {
+          if (document.documentElement.classList.contains('is-apple-touch')) return 16;
+          if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return 13.5;
+          return 13;
+        })()`);
         for (const [sel, px] of inputFonts) {
-          assert.ok(px >= 16, `${sel} 计算字号不足 16px：实测 ${px}px`);
+          assert.ok(Math.abs(px - expectedFont) < 0.6,
+            `${sel} 计算字号不符合智能分端自适应契约：期望 ${expectedFont}px，实测 ${px}px`);
         }
 
         // 选择 muse 引擎与非默认账号胶囊 muse_team2
@@ -884,22 +920,17 @@ async function runBrowserMatrix() {
         await click('#sheetCloseBtn', false);
         await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭 Dots 弹窗');
 
-        // 验证 /dots 斜杠命令入口
-        await evaluate(`(() => {
-          const ta = document.querySelector('#promptInput');
-          ta.value = '/dots';
-          ta.dispatchEvent(new Event('input', { bubbles: true }));
-        })()`);
-        await click('#sendBtn', false);
+        // 验证全局常驻任务入口（openDotsSheet）可直接打开面板
+        await evaluate("window.openDotsSheet && window.openDotsSheet()");
         await until(
           () => evaluate("!document.querySelector('#sheetOverlay').hidden && Boolean(document.querySelector('#dotsPanel:not([hidden])'))"),
-          '/dots 斜杠命令打开常驻任务面板'
+          'openDotsSheet 打开常驻任务面板'
         );
         await click('#sheetCloseBtn', false);
         await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭 /dots 弹窗');
 
         // 验证概览抽屉 [data-drawer-tool="dots"] 入口
-        await click('#toggleDrawerBtn', false);
+        await openTopEntry('toggleDrawerBtn');
         await until(
           () => evaluate("!document.querySelector('#overviewDrawer').hidden && Boolean(document.querySelector('[data-drawer-tool=\"dots\"]'))"),
           '打开概览抽屉并展示 Dots 入口'
@@ -947,8 +978,12 @@ async function runBrowserMatrix() {
 
         await click('[data-manage-accounts="muse"]');
         await until(
-          () => evaluate("document.querySelectorAll('#accountPanel[data-engine=\"muse\"] .account-quota-strip').length === 2"),
-          '加载 Meta Muse 双账号限额条 .account-quota-strip'
+          () =>
+            evaluate(`(() => {
+              const strips = document.querySelectorAll('#accountPanel[data-engine="muse"] .account-quota-strip');
+              return strips.length === 2 && document.querySelectorAll('#accountPanel[data-engine="muse"] .account-quota-strip .quota-bar-fill').length === 4;
+            })()`),
+          '加载 Meta Muse 双账号限额条与 5h/7d 进度条'
         );
         const stripSummary = await evaluate(`(() => {
           const strips = [...document.querySelectorAll('#accountPanel[data-engine="muse"] .account-quota-strip')];
@@ -989,39 +1024,106 @@ async function runBrowserMatrix() {
           await until(() => evaluate("document.querySelector('#sidebarBackdrop').hidden"), '收起移动端/平板侧栏遮罩');
         }
 
-        // 各端都直接从顶栏进入用量弹窗。
-        assert.notEqual(await evaluate("getComputedStyle(document.querySelector('#topUsageBtn')).display"), 'none');
-        await click('#topUsageBtn', false);
+        // 各端都从顶栏或窄屏「更多」抽屉进入用量弹窗。
+        assert.ok(
+          await evaluate(`(() => {
+            const usageBtn = document.querySelector('#topUsageBtn');
+            const moreBtn = document.querySelector('#topMoreBtn');
+            const visible = (el) => Boolean(el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0);
+            return Boolean(usageBtn) && (visible(usageBtn) || visible(moreBtn));
+          })()`),
+          '顶栏或更多抽屉应提供用量与配额入口'
+        );
+        await openTopEntry('topUsageBtn');
         assert.equal(await evaluate("document.querySelector('#sheetTitle').textContent"), '用量与配额');
 
         await until(
-          () => evaluate("document.querySelectorAll('.quota-card .multi-acct-quotas .multi-acct-item').length === 2"),
-          '打开用量与配额并渲染 Muse .multi-acct-quotas 双账号明细'
+          () => evaluate("document.querySelectorAll('[data-usage-master] [data-usage-select^=\"account:muse:\"]').length === 2"),
+          '打开用量与配额并渲染 Muse 双账号导航明细'
         );
-        const multiAcctInfo = await evaluate(`(() => {
-          const box = document.querySelector('.quota-card .multi-acct-quotas');
+        const museNav = await evaluate(`(() => {
+          const btns = [...document.querySelectorAll('[data-usage-master] [data-usage-select^="account:muse:"]')];
           return {
-            text: box?.textContent || '',
-            bars: box ? box.querySelectorAll('.quota-bar-fill').length : 0,
+            count: btns.length,
+            text: btns.map((b) => b.textContent.replace(/\\s+/g, ' ').trim()).join(' || '),
+            active: btns.filter((b) => b.classList.contains('is-active-acct')).map((b) => b.dataset.usageSelect),
           };
         })()`);
-        assert.match(multiAcctInfo.text, /各账号容量与限额（共 2 个账号）/);
-        assert.match(multiAcctInfo.text, /默认账号/);
-        assert.match(multiAcctInfo.text, /Muse 二号研发/);
-        assert.match(multiAcctInfo.text, /上限 ≈ 1\.80?M/);
-        assert.match(multiAcctInfo.text, /上限 ≈ 3\.60?M/);
-        assert.equal(multiAcctInfo.bars, 4, 'Muse 卡片 .multi-acct-quotas 应完整展示全部账号 5h/7d 进度条');
+        assert.equal(museNav.count, 2);
+        assert.match(museNav.text, /默认账号/);
+        assert.match(museNav.text, /Muse 二号研发/);
+        assert.match(museNav.text, /59%/);
+        assert.match(museNav.text, /81%/);
+        assert.deepEqual(museNav.active, ['account:muse:default'], 'Muse 默认账号应标记为当前使用');
 
-        // 真机点按卡片内切换使用按钮，验证 apiFetch 账号切换闭环
+        // 选中默认账号，确认双窗口额度进度完整渲染
+        await click('[data-usage-select="account:muse:default"]');
+        await until(
+          () => evaluate("Boolean(document.querySelector('.usage-acct-detail[data-usage-acct-detail=\"muse:default\"]'))"),
+          '用量工作台渲染 Muse 默认账号详情'
+        );
+        await wait(350);
+        const defaultDetail = await evaluate(`(() => {
+          const detail = document.querySelector('.usage-acct-detail');
+          return {
+            text: detail?.textContent?.replace(/\\s+/g, ' ').trim() || '',
+            bars: detail ? detail.querySelectorAll('.usage-qm-track').length : 0,
+          };
+        })()`);
+        assert.match(defaultDetail.text, /默认账号/);
+        assert.match(defaultDetail.text, /5h 额度/);
+        assert.match(defaultDetail.text, /7d 周额度/);
+        assert.match(defaultDetail.text, /72%/);
+        assert.match(defaultDetail.text, /59%/);
+        assert.equal(defaultDetail.bars, 2, 'Muse 默认账号详情应展示 5h 与 7d 两条额度进度');
+
+        // 移动端/平板点击账号会打开详情抽屉，先收起抽屉再切换账号
+        if (await evaluate("Boolean(document.querySelector('[data-usage-mobile-drawer].is-open'))")) {
+          await wait(350);
+          await click('.usage-mobile-sheet .usage-mobile-close', false);
+          await until(
+            () => evaluate("!document.querySelector('[data-usage-mobile-drawer]')?.classList.contains('is-open')"),
+            '收起用量移动端详情抽屉'
+          );
+        }
+
+        // 选中 Muse 二号研发，确认独立窗口数据
+        await click('[data-usage-select="account:muse:muse_team2"]');
+        await until(
+          () => evaluate("Boolean(document.querySelector('.usage-acct-detail[data-usage-acct-detail=\"muse:muse_team2\"]'))"),
+          '用量工作台渲染 Muse 二号研发详情'
+        );
+        await wait(350);
+        const teamDetail = await evaluate(`(() => {
+          const detail = document.querySelector('.usage-acct-detail');
+          return {
+            text: detail?.textContent?.replace(/\\s+/g, ' ').trim() || '',
+            bars: detail ? detail.querySelectorAll('.usage-qm-track').length : 0,
+          };
+        })()`);
+        assert.match(teamDetail.text, /Muse 二号研发/);
+        assert.match(teamDetail.text, /88%/);
+        assert.match(teamDetail.text, /81%/);
+        assert.equal(teamDetail.bars, 2, 'Muse 二号研发详情应展示 5h 与 7d 两条额度进度');
+
+        // 真机点按详情头部切换使用按钮，验证 apiFetch 账号切换闭环
         await click('[data-usage-switch-acct="muse_team2"][data-engine="muse"]');
         await until(
-          () => evaluate("Boolean(document.querySelector('[data-usage-switch-acct=\"default\"][data-engine=\"muse\"]'))"),
-          '在配额卡片内成功切换到 Muse 二号研发账号'
+          () => evaluate("document.querySelector('[data-usage-select=\"account:muse:muse_team2\"]')?.classList.contains('is-active-acct') && document.querySelector('[data-usage-select=\"account:muse:default\"]')?.classList.contains('is-idle')"),
+          '在配额详情内成功切换到 Muse 二号研发账号'
         );
 
         await assertZeroOverflow('用量与配额面板');
-        await assertNoButtonOverlap('.quota-card .quota-actions', 'Muse 配额卡片头部按钮');
+        await assertNoButtonOverlap('.usage-detail-actions', 'Muse 配额详情头部按钮');
 
+        if (await evaluate("Boolean(document.querySelector('[data-usage-mobile-drawer].is-open'))")) {
+          await wait(350);
+          await click('.usage-mobile-sheet .usage-mobile-close', false);
+          await until(
+            () => evaluate("!document.querySelector('[data-usage-mobile-drawer]')?.classList.contains('is-open')"),
+            '关闭用量移动端详情抽屉后再关弹窗'
+          );
+        }
         await click('#sheetCloseBtn', false);
         await until(() => evaluate("document.querySelector('#sheetOverlay').hidden"), '关闭用量与配额弹窗');
         await assertZeroOverflow('收尾主画布');

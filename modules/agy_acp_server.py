@@ -185,19 +185,38 @@ def _remember_thought_levels(options):
         _UPSTREAM_THOUGHT_LEVELS = values
 
 
+_USAGE_TOKEN_FIELDS = (
+    'inputTokens', 'outputTokens', 'cachedReadTokens', 'thoughtTokens', 'totalTokens',
+    'input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'total_tokens',
+)
+
+
 def _usage(acc, usage, prompt_id):
     if not isinstance(usage, dict):
         return
-    fields = dict(inputTokens='input_tokens', outputTokens='output_tokens', cachedReadTokens='cache_read_tokens',
-                  thoughtTokens='thinking_tokens', totalTokens='total_tokens')
+    fields = dict(
+        inputTokens='input_tokens', outputTokens='output_tokens', cachedReadTokens='cache_read_tokens',
+        thoughtTokens='thinking_tokens', totalTokens='total_tokens',
+        input_tokens='input_tokens', output_tokens='output_tokens', cache_read_tokens='cache_read_tokens',
+        thinking_tokens='thinking_tokens', total_tokens='total_tokens',
+    )
     acc._agy_usage({dest: usage[src] for src, dest in fields.items() if src in usage}, prompt_id)
+
+
+def _usage_tokens(update):
+    """提取 usage_update 的 token 字段：优先 usage/tokenUsage 子字典，否则取顶层平铺字段。"""
+    for key in ('usage', 'tokenUsage'):
+        value = update.get(key)
+        if isinstance(value, dict):
+            return value
+    return {key: update[key] for key in _USAGE_TOKEN_FIELDS if key in update}
 
 
 def _text(value):
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) if value else ''
 
 
-def _feed_update(acc, update, on_title=None):
+def _feed_update(acc, update, on_title=None, prompt_key=None):
     """把 AGY 通知映射为累加器事件，保留结构化工具 Diff 与上下文统计。"""
     kind = update.get('sessionUpdate')
     if kind == 'session_info_update':
@@ -246,8 +265,12 @@ def _feed_update(acc, update, on_title=None):
     elif kind == 'plan':
         acc.upsert_tool('plan', 'update_plan', detail=_text(dict(steps=update.get('entries', []))), status='done')
         return True
-    elif kind == 'usage_update':
-        return acc.record_agy_context(update.get('used'), update.get('size'))
+    elif kind in ('usage_update', 'usage'):
+        changed = acc.record_agy_context(update.get('used'), update.get('size'))
+        tokens = _usage_tokens(update)
+        if tokens:
+            _usage(acc, tokens, prompt_key if prompt_key is not None else 'agy-acp')
+        return bool(changed or tokens)
     return False
 
 
@@ -690,11 +713,14 @@ class _AgySessionRunner(AcpSessionRunner):
             if ctx['acc'].set_agy_acp_model(entries.get('model', {}).get('currentValue'),
                                             thought_level=thinking.get('currentValue') if thinking else ''):
                 ctx['progress']()
-        elif _feed_update(ctx['acc'], update):
+        elif _feed_update(ctx['acc'], update, prompt_key=self._usage_prompt_key()):
             ctx['progress']()
 
+    def _usage_prompt_key(self):
+        return self.current_usage_prompt() or 'agy-acp'
+
     async def on_usage_update(self, usage, update):
-        _usage(self.context['acc'], usage, self._active_prompt)
+        _usage(self.context['acc'], usage, self._usage_prompt_key())
 
     def _thread_id(self):
         return str(self.context.get('thread_id') or getattr(self.context['acc'], 'scope_key', '')

@@ -134,7 +134,8 @@ def test_create_turn_messages_atomic_matches_legacy_writes(tmp_path, monkeypatch
     for key in ('last_status', 'last_started_at', 'unread_done', 'updated_at',
                 'message_count', 'turn_count', 'last_preview', 'last_model'):
         assert fresh[key] == legacy_fresh[key]
-    assert after_write_calls == [{'thread_id': atomic_thread['id'], 'affects_list': True}]
+    assert after_write_calls == [{'thread_id': atomic_thread['id'], 'affects_list': True,
+                                  'affects_settings': True}]
     assert atomic_thread['id'] not in db.get_manual_confirms()
     db.close()
 

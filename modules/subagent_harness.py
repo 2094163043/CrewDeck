@@ -2804,6 +2804,34 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     store = None
     owns_store = recorded = False
     last_flush, last_count, last_usage = start, -1, None
+    last_persist_sig: tuple[Any, ...] | None = None
+    last_progress_state_sig: tuple[Any, ...] | None = None
+    last_usage_broadcast_sig: tuple[Any, ...] | None = None
+    # 按当前 run 实例缓存账号元数据查询结果，避免每次 persist() 重复查库。
+    run_account_meta_cache: dict[tuple[Any, ...], tuple[str, str]] = {}
+
+    def _cached_run_account_meta(db_obj) -> tuple[str, str]:
+        if isinstance(gateway, dict):
+            gateway_key = (gateway.get('id'), gateway.get('name'))
+        else:
+            gateway_key = id(gateway) if gateway is not None else None
+        cache_key = (id(db_obj), engine, account, gateway_key)
+        cached = run_account_meta_cache.get(cache_key)
+        if cached is None:
+            cached = _resolve_run_account_meta(db_obj, engine, account, gateway)
+            run_account_meta_cache[cache_key] = cached
+        return cached
+
+    def _acc_progress_signature() -> tuple[Any, ...]:
+        # 汇总正文、思考、工具、错误与用量签名，供 progress() 跳过完全一致的无意义重写。
+        usage_sig = (len(acc.api_steps), acc.input_tokens, acc.cached_tokens, acc.output_tokens,
+                     acc.reasoning_tokens, acc.cost_usd)
+        return (id(acc), acc.content, acc.thinking, cli._tools_signature(acc.tool_events),
+                len(acc.errors), usage_sig)
+
+    def _acc_progress_state_sig() -> tuple[Any, ...]:
+        tool_state = tuple((item.get('id'), item.get('status')) for item in acc.tool_events)
+        return (id(acc), tool_state, len(acc.errors))
     # 切号轨迹、已尝试账号与原始请求模型：网关账号会改写 cli 模型，切号匹配须用原模型。
     account_switches: list[dict[str, Any]] = []
     # 全渠道账号耗尽强停机信号：置位后由 persist() 落库并在最终报告回显，交由用户决定是否切换渠道。
@@ -2815,6 +2843,24 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
     tried_accounts: set[str] = set()
     requested_model = model
     usage_broadcaster = _get_usage_broadcaster(on_progress)
+
+    def broadcast_usage_update(is_finished=False):
+        """子代理用量写入数据库后广播 usage_updated；无真实用量或签名未变时静默跳过。"""
+        nonlocal last_usage_broadcast_sig
+        usage_counts = (acc.input_tokens, acc.cached_tokens, acc.output_tokens,
+                        acc.reasoning_tokens, acc.cost_usd)
+        if not any(usage_counts):
+            return
+        sig = (*usage_counts, bool(is_finished))
+        if sig == last_usage_broadcast_sig:
+            return
+        last_usage_broadcast_sig = sig
+        if callable(usage_broadcaster):
+            try:
+                usage_broadcaster({'type': 'usage_updated'})
+            except Exception:
+                pass
+
     stderr_text = ''
     # 早停回交与运行中检查点状态：统一由 persist() 落库并在最终报告中回显。
     replan_needed, replan_reason, replan_trigger = False, '', ''
@@ -2882,7 +2928,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 exit_id=exit_id, workspace_dir=workspace_dir, task=task)
             # 建记录即带上运行进程标识与当前生效账号，卡片头部与详情抽屉首屏无需等待首次 persist 刷新。
             metrics = _current_runner_identity()
-            acct_id, acct_label = _resolve_run_account_meta(store or db, engine, account, gateway)
+            acct_id, acct_label = _cached_run_account_meta(store or db)
             if acct_id:
                 metrics['account_id'] = acct_id
             if acct_label:
@@ -2917,6 +2963,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
         return True
 
     def persist(*, extra=None, is_finished=False, **fields):
+        nonlocal last_persist_sig, last_progress_state_sig
         if recorded:
             with contextlib.suppress(Exception):
                 effective_model = model or getattr(acc, 'detected_model', '')
@@ -2942,7 +2989,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     # 账号均衡/排队指标同样在遥测重建后补回，供前端与日志展示。
                     fields.setdefault('stage_metrics', {}).update(account_slot_metrics)
                 # 每次落库都刷新当前生效账号，切号后自动覆盖为新账号；不改动网关/本地渠道的计费字段。
-                acct_id, acct_label = _resolve_run_account_meta(store or db, engine, account, gateway)
+                acct_id, acct_label = _cached_run_account_meta(store or db)
                 if acct_id or acct_label:
                     metrics = fields.setdefault('stage_metrics', {})
                     if acct_id:
@@ -2987,10 +3034,17 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 if extra:
                     try:
                         inspect_update(store.update_subagent_run(run_id, **fields, **extra))
+                        last_persist_sig = _acc_progress_signature()
+                        last_progress_state_sig = _acc_progress_state_sig()
+                        broadcast_usage_update(is_finished)
                         return
                     except TypeError:
                         pass
                 inspect_update(store.update_subagent_run(run_id, **fields))
+                broadcast_usage_update(is_finished)
+            # 记录最近一次实际落盘的内容与状态签名，供 progress() 跳过完全一致的重复重写。
+            last_persist_sig = _acc_progress_signature()
+            last_progress_state_sig = _acc_progress_state_sig()
 
     def _mark_cancelled_fast():
         # 取消后先单独落终态，不等待进程组回收或工作区快照，避免强杀后状态滞留 running。
@@ -3002,14 +3056,24 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                     finished_at=time.time(), duration_ms=int((time.monotonic() - start) * 1000))
 
     def progress():
-        nonlocal last_flush, last_count, last_usage
+        nonlocal last_flush, last_count, last_usage, last_persist_sig, last_progress_state_sig
         now, count = time.monotonic(), len(acc.tool_events)
         usage = (len(acc.api_steps), acc.input_tokens, acc.cached_tokens, acc.output_tokens, acc.reasoning_tokens, acc.cost_usd)
-        if now - last_flush >= .5 or count != last_count or usage != last_usage:
-            last_flush, last_count, last_usage = now, count, usage
-            persist()
-            if on_progress:
-                on_progress(dict(harness_name=name, tool_count=count, run_id=run_id))
+        sig = _acc_progress_signature()
+        # 与上次落盘签名完全一致时跳过无意义重写。
+        if sig == last_persist_sig:
+            return
+        state_sig = _acc_progress_state_sig()
+        # 工具状态变更、错误出现或轮次累加器切换时立即落盘，常规进度按 1.2s 节流。
+        state_changed = state_sig != last_progress_state_sig
+        if not state_changed and now - last_flush < 1.2:
+            return
+        last_flush, last_count, last_usage = now, count, usage
+        last_persist_sig = sig
+        last_progress_state_sig = state_sig
+        persist()
+        if on_progress:
+            on_progress(dict(harness_name=name, tool_count=count, run_id=run_id))
 
     def queued(holders, overlaps, lock_wait=None):
         nonlocal routing_reason
@@ -3123,7 +3187,7 @@ async def _run_harness_subagent_once(harness: str, task: str, workspace_dir: str
                 local = gb.local_gateway(db, engine, billing_provider)
                 if local:
                     exit_id = direct_exit
-        acct_id, acct_label = _resolve_run_account_meta(db_handle, engine, account, gateway)
+        acct_id, acct_label = _cached_run_account_meta(db_handle)
         account_slot_metrics.update(
             account_id=acct_id or account,
             account_label=acct_label or '',

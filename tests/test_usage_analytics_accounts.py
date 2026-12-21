@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import sqlite3
 import time
@@ -95,10 +96,13 @@ def test_analytics_only_and_full_summary_share_account_names(tmp_path, monkeypat
     db, ids = _seed_db(tmp_path)
     app = _build_app(monkeypatch, db, tmp_path)
     try:
+        # 路由读取统计缓存时必须浅拷贝外层包装，不得原地修改缓存内的嵌套结构。
+        cached_snapshot = copy.deepcopy(db.query_usage_analytics(7))
         fast = _get(app, '/api/usage/summary?days=7&analytics_only=1')
         assert fast.status_code == 200, fast.text
         full = _get(app, '/api/usage/summary?days=7')
         assert full.status_code == 200, full.text
+        assert db.query_usage_analytics(7) == cached_snapshot
         fast_an = fast.json()['analytics']
         full_an = full.json()['analytics']
 
@@ -128,5 +132,69 @@ def test_analytics_only_and_full_summary_share_account_names(tmp_path, monkeypat
                     assert day_names[key] == expected
             assert all(not (len(name) == 32 and all(c in '0123456789abcdef' for c in name))
                        for name in day_names.values())
+    finally:
+        db.close()
+
+
+def test_account_usage_matches_main_stats_for_steps_legacy_and_reprice(tmp_path):
+    """账号聚合对齐主统计的 api_steps 修正、旧子代理估算与最新费率重算。"""
+    db = HubDatabase(tmp_path / 'account-parity-rules.db')
+    try:
+        tid = db.create_thread('账号口径对齐')['id']
+        # 精确步骤修正：存储累计量大于步骤和，按步骤精确值计入。
+        steps_msg = db.add_message(tid, 'assistant', 'ok', engine='agy', model='gemini-2.5-pro',
+                                   status='done')['id']
+        db.update_message(
+            steps_msg,
+            input_tokens=1000,
+            cached_tokens=100,
+            output_tokens=2000,
+            reasoning_tokens=50,
+            cost_usd=9.9,
+            stage_metrics={
+                'account_id': 'acct-steps',
+                'api_steps': [{
+                    'exact_usage': True,
+                    'input_tokens': 300,
+                    'cached_tokens': 20,
+                    'output_tokens': 200,
+                    'reasoning_tokens': 10,
+                }],
+            },
+        )
+        # 已知模型按最新费率重算，不沿用存储的异常高价。
+        repriced = db.add_message(tid, 'assistant', 'ok', engine='codex', model='gpt-5',
+                                  status='done')['id']
+        db.update_message(
+            repriced,
+            input_tokens=1_000_000,
+            output_tokens=100_000,
+            cost_usd=999.0,
+            stage_metrics={'account_id': 'acct-reprice'},
+        )
+        # 非失败旧子代理无 Token 时按正文与工具内容估算。
+        legacy = db.create_subagent_run('legacy-account-run', thread_id=tid, message_id=steps_msg,
+                                        harness='codex', model='gpt-5', task='旧任务')
+        db.update_subagent_run(
+            legacy['id'],
+            status='done',
+            thinking='先思考' * 60,
+            content='最终回答' * 60,
+            tool_events=[{'title': 'read_file', 'detail': {'path': 'a.py'}, 'output': '输出' * 100}],
+            tool_count=1,
+        )
+
+        analytics = db.query_usage_analytics(7)
+        accounts = db.query_account_model_usage(7)
+        assert sum(row['calls'] for row in accounts) == analytics['totals']['turns']
+        assert sum(row['total_tokens'] for row in accounts) == analytics['totals']['total_tokens']
+        assert sum(row['cost_usd'] for row in accounts) == pytest.approx(analytics['totals']['cost_usd'])
+        assert sum(row['cached_tokens'] for row in accounts) == analytics['totals']['cached_tokens']
+        assert sum(row['output_tokens'] for row in accounts) == analytics['totals']['output_tokens']
+        daily_accounts = [row for day in analytics['daily'] for row in day['by_account']]
+        assert sum(row['calls'] for row in daily_accounts) == analytics['totals']['turns']
+        assert sum(row['total_tokens'] for row in daily_accounts) == analytics['totals']['total_tokens']
+        assert sum(row['cost_usd'] for row in daily_accounts) == pytest.approx(
+            analytics['totals']['cost_usd'])
     finally:
         db.close()

@@ -678,6 +678,8 @@
     },
     usageCache: null,
     usageStale: false,
+    // 统计面板独立脏标记：配额预热/轻量刷新后仍需单独拉取最新 analytics。
+    usageAnalyticsStale: true,
     usageTab: 'quotas',
     usageSelection: { kind: 'overview' },
     usageAcctDay: '',
@@ -1008,6 +1010,7 @@
       const restoredDays = Number(obj.analytics?.days || obj.usage?.days);
       if ([7, 30].includes(restoredDays)) state.usageDays = restoredDays;
       state.usageStale = true;
+      state.usageAnalyticsStale = true;
     }
   } catch (_) {}
 
@@ -2103,6 +2106,8 @@
   }
 
   const wrappedCode = new Set();
+  // 代码块换行状态变化时递增，使 renderMarkdown 缓存不会复用旧换行类名。
+  let markdownRenderRevision = 0;
   const codeLanguages = new Set('js javascript ts typescript jsx tsx py python sh bash zsh shell json yaml yml toml ini sql css html xml go rust c cpp java'.split(' '));
   const keywords = new Set('const let var if elif else for while in of do done then fi case switch return break continue class def function func fn async await import from export default try except catch finally throw new this true false null none public private static void int string struct package use impl match mut select insert update delete where join as into create table and or not'.split(' '));
   function highlightCode(raw,lang) {
@@ -2554,21 +2559,42 @@
     return engine;
   }
   const markdownPolicy={ALLOWED_TAGS:'p div span br hr h1 h2 h3 h4 h5 h6 strong em del kbd blockquote ul ol li input button small pre code a img table thead tbody tr th td'.split(' '),ALLOWED_ATTR:'class id href src alt loading decoding target rel title start type disabled checked style'.split(' '),ADD_URI_SAFE_ATTR:['type'],ALLOW_DATA_ATTR:true,ALLOW_ARIA_ATTR:true,ALLOWED_URI_REGEXP:/^(?:https?:\/\/|conversation:\/\/[\w.:-]+$|\/(?:api|static)\/)/i};
+  // 渲染结果 LRU 缓存：键包含引擎就绪态、文本、消息槽位与影响输出的选项上下文，避免未加载引擎时的回退 HTML 被误缓存。
+  const markdownRenderCache = new Map();
+  const MARKDOWN_RENDER_CACHE_LIMIT = 400;
   function renderMarkdown(md,msgId='m0',options={}){
     const factory=window.markdownit||globalThis.markdownit;
     const purifier=window.DOMPurify||globalThis.DOMPurify;
-    if(!factory||!purifier?.sanitize){usedFallback=true;return fallbackMarkdown(md,msgId,options);}
+    const engineReady=Boolean(factory&&purifier?.sanitize);
+    if(!engineReady){usedFallback=true;return fallbackMarkdown(md,msgId,options);}
     markdownEngine ||= buildMarkdown(factory);options.codeIndex ||= 0;options.imgIndex ||= 0;
     // 图片去重表：由调用方（streamParts）跨片段续用；一次性渲染用私有表且不回写普通 options。
-    const seenImages=options.seenImages instanceof Map?options.seenImages:new Map();
+    const sharedSeen=options.seenImages instanceof Map;
+    const seenImages=sharedSeen?options.seenImages:new Map();
+    const text=String(md||'');
+    const threadId=currentImageThreadId(options),workspace=currentImageWorkspace(options);
+    const activeScope=typeof state!=='undefined'?(state.activePcSessionId||state.activeThreadId||''):'';
+    // 跨片段共享去重表存在可变副作用，跳过缓存以确保图片槽位与去重结果准确。
+    const cacheable=!sharedSeen;
+    const cacheKey=cacheable?JSON.stringify([engineReady?1:0,msgId,text,options.codeIndex,options.imgIndex,threadId,workspace,activeScope,markdownRenderRevision]):'';
+    if(cacheable&&markdownRenderCache.has(cacheKey)){
+      const hit=markdownRenderCache.get(cacheKey);
+      markdownRenderCache.delete(cacheKey);
+      markdownRenderCache.set(cacheKey,hit);
+      options.codeIndex=hit.codeIndex;
+      options.imgIndex=hit.imgIndex;
+      return hit.html;
+    }
     const values=new Map();let prefix;
     const protect=(name,value)=>{
       prefix ||= 'tailaimd'+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')+'x';
       const key=prefix+values.size;values.set(`data-${name}="${key}"`,`data-${name}="${escapeHtml(value)}"`);return key;
     };
-    const html=markdownEngine.render(String(md||''),{msgId,options,protect,threadId:currentImageThreadId(options),workspace:currentImageWorkspace(options),seenImages});
+    const html=markdownEngine.render(text,{msgId,options,protect,threadId,workspace,seenImages});
     const clean=purifier.sanitize(html,markdownPolicy);
-    return values.size?clean.replace(new RegExp(`data-(?:mermaid-src|tex)="${prefix}\\d+"`,'g'),attr=>values.get(attr)??attr):clean;
+    const result=values.size?clean.replace(new RegExp(`data-(?:mermaid-src|tex)="${prefix}\\d+"`,'g'),attr=>values.get(attr)??attr):clean;
+    if(cacheable)setBoundedMap(markdownRenderCache,cacheKey,{html:result,codeIndex:options.codeIndex,imgIndex:options.imgIndex},MARKDOWN_RENDER_CACHE_LIMIT);
+    return result;
   }
   function fallbackMarkdown(md, msgId = 'm0', options={}) {
     const text=String(md || '').replace(/\r\n/g,'\n'), blocks=[];

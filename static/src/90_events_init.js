@@ -421,14 +421,18 @@
       return true;
     }
     if (msg.type !== 'usage_updated') return false;
-    // 每轮结束只把统计标为过期，不后台拉配额；仅统计页可见时按需取轻量 analytics_only。
+    // 每轮结束只把统计标为过期，不后台拉配额；面板可见时按节流静默补拉轻量 analytics_only。
     state.usageStale = true;
     state.usageAnalyticsStale = true;
     if (msg.cooldowns_changed === true) scheduleUsageCooldownRefresh(msg);
     if (usageVisible() && (state.usageTab === 'analytics' || $('sheetBody')?.querySelector?.('[data-usage-workbench]'))) {
-      state.usageAnalyticsStale = false;
-      if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
-      else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+      if (typeof scheduleUsageAnalyticsRefresh === 'function') {
+        scheduleUsageAnalyticsRefresh();
+      } else {
+        state.usageAnalyticsStale = false;
+        if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
+        else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+      }
     }
     return true;
   }
@@ -3040,6 +3044,8 @@
         if (pre) {
           const wrapped=pre.classList.toggle('is-wrapped'), key=wrapKey(wrapBtn.dataset.wrapCode);
           if (wrapped) wrappedCode.add(key); else wrappedCode.delete(key);
+          // 换行状态变化后递增修订号，确保 Markdown 渲染缓存不会返回旧类名。
+          markdownRenderRevision++;
           wrapBtn.setAttribute('aria-pressed',String(wrapped));
         }
         return;

@@ -354,9 +354,15 @@
   // 只合并消息数据，视图层自行处理卡片缓存失效与合帧调度。
   function applyTurnUpdateToMessage(msg,event,opts={}){
     const heartbeat=Boolean(opts.heartbeat??event.type==='turn_heartbeat');
-    const result={ignored:false,shouldSchedule:false,contentChanged:false,telemetryVisualChanged:false,progressAdvanced:false,promptDispatchedChanged:false,lockQueueChanged:false};
+    const result={ignored:false,shouldSchedule:false,contentChanged:false,telemetryVisualChanged:false,progressAdvanced:false,promptDispatchedChanged:false,lockQueueChanged:false,usageChanged:false};
     // 终态之后的流式进度属于迟到帧，不能重开思考框或改写最终正文。
     if(!msg||msg.status==='cancelled'||isTerminalMessageStatus(msg.status))return {...result,ignored:true};
+    const usageFingerprint = target => [
+      target?.input_tokens, target?.cached_tokens, target?.output_tokens, target?.reasoning_tokens, target?.cost_usd,
+      target?.stage_metrics?.input_tokens, target?.stage_metrics?.cached_tokens, target?.stage_metrics?.output_tokens,
+      target?.stage_metrics?.reasoning_tokens, target?.stage_metrics?.cost_usd, target?.stage_metrics?.total_tokens
+    ].map(value => value ?? '').join('|');
+    const prevUsageFingerprint = usageFingerprint(msg);
     const prevTelemetryVisualFingerprint=turnTelemetryVisualFingerprint(msg);
     const metrics=event.telemetry?.stage_metrics||event.telemetry;
     if((event.telemetry?.prompt_dispatched||metrics?.prompt_dispatched)&&!msg._promptDispatched){
@@ -454,6 +460,7 @@
       &&!Object.hasOwn(event,'awaiting_input')&&!Object.hasOwn(event,'pending_question');
     const nonHeartbeatUpdate=!heartbeat&&!subagentClockOnly&&(event.type==='turn_update'||event.type==='turn_telemetry');
     result.telemetryVisualChanged=telemetryVisualChanged;
+    result.usageChanged=usageFingerprint(msg)!==prevUsageFingerprint;
     result.shouldSchedule=Boolean(result.contentChanged||telemetryVisualChanged||nonHeartbeatUpdate);
     return result;
   }
@@ -776,6 +783,14 @@
           }
           if(update.shouldSchedule)scheduleTurn(m);
           else syncHeartbeatSubagentStats(m,msg,update);
+          // 流式进度里的 Token/费用变化同样需要同步统计脏标记，并在面板打开时节流静默刷新。
+          if(update.usageChanged){
+            state.usageStale = true;
+            state.usageAnalyticsStale = true;
+            if (usageVisible() && (state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) {
+              if (typeof scheduleUsageAnalyticsRefresh === 'function') scheduleUsageAnalyticsRefresh();
+            }
+          }
         }
         if (m || heartbeat) {
           if (typeof syncStreamingMeters === 'function') syncStreamingMeters(); else syncControlsUI();
@@ -853,10 +868,14 @@
         scheduleDiff(true);
         state.usageStale = true;
         state.usageAnalyticsStale = true;
-        if (usageVisible() && state.usageTab === 'analytics') {
-          state.usageAnalyticsStale = false;
-          if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
-          else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+        if (usageVisible() && (state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) {
+          if (typeof scheduleUsageAnalyticsRefresh === 'function') {
+            scheduleUsageAnalyticsRefresh();
+          } else {
+            state.usageAnalyticsStale = false;
+            if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
+            else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+          }
         }
         if(visiblePage())await selectThread(state.activeThreadId, false);
         else state.hiddenFinishedId=msg.thread_id;

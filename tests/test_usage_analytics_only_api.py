@@ -57,7 +57,7 @@ def _analytics(days):
     }
 
 
-@pytest.mark.parametrize("requested,expected", [(7, 7), (30, 30), (14, 7)])
+@pytest.mark.parametrize("requested,expected", [(7, 7), (30, 30), (14, 14), (0, 1), (120, 90)])
 @pytest.mark.parametrize("flag", ["1", "true"])
 def test_analytics_only_short_circuits_external_queries(api, monkeypatch, requested, expected, flag):
     db, app = api

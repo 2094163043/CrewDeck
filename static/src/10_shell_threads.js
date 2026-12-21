@@ -3675,10 +3675,16 @@
         renderThreads(new Set([msg.thread_id]));
         if(state.activeThread?.id===msg.thread_id)syncComposerActions();
       }
-      if(visiblePage())for(const clock of document.querySelectorAll('[data-run-clock]'))if(clock.dataset.runClock===msg.thread_id)updateClock(clock);
-      // 进度心跳可能早于时钟节点挂载：兜底按行同步独立 Token 行，保持隐藏态与胶囊数字一致。
-      if(visiblePage()&&typeof document.querySelectorAll==='function'){
-        for(const tokenRow of document.querySelectorAll('[data-run-token-row]'))if(tokenRow.dataset?.runTokenRow===msg.thread_id)syncLiveTokenRow(tokenRow,msg.thread_id);
+      if(visiblePage()){
+        // 仅定位侧栏对应会话行，避免每次进度心跳全文档扫描所有时钟与 Token 行。
+        const sidebar=$('threadList');
+        const rawId=String(msg.thread_id);
+        const escapedId=typeof CSS!=='undefined'&&typeof CSS.escape==='function'?CSS.escape(rawId):rawId.replace(/["\\]/g,'\\$&');
+        const row=sidebar?.querySelector?.(`[data-tid="${escapedId}"], [data-pcsid="${escapedId}"]`);
+        const clock=row?.querySelector?.('[data-run-clock]');
+        if(clock)updateClock(clock);
+        const tokenRow=row?.querySelector?.('[data-run-token-row]');
+        if(tokenRow)syncLiveTokenRow(tokenRow,rawId);
       }
       return;
     }
@@ -4572,17 +4578,17 @@
         </div>
         <div>
           <label class="field-label" for="dotsTitleInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">任务名称</label>
-          <input id="dotsTitleInp" class="clean-input" style="font-size:16px;" maxlength="80" required placeholder="输入任务名称" value="${escapeHtml(d.title || '')}" autocomplete="off">
+          <input id="dotsTitleInp" class="clean-input" maxlength="80" required placeholder="输入任务名称" value="${escapeHtml(d.title || '')}" autocomplete="off">
         </div>
         <div>
           <label class="field-label" for="dotsGoalInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">持续目标与检查指令</label>
-          <textarea id="dotsGoalInp" class="clean-input" rows="3" style="font-size:16px;height:auto;padding:10px 12px;line-height:1.55;" required placeholder="说明要持续盯住什么、什么情况静默通过、什么情况提醒或提请人工确认…">${escapeHtml(d.goal_prompt || '')}</textarea>
+          <textarea id="dotsGoalInp" class="clean-input" rows="3" style="height:auto;padding:10px 12px;line-height:1.55;" required placeholder="说明要持续盯住什么、什么情况静默通过、什么情况提醒或提请人工确认…">${escapeHtml(d.goal_prompt || '')}</textarea>
         </div>
         <div>
           <span class="field-label" style="display:block;margin-bottom:5px;font-size:12.2px;color:var(--ink-2);">调度频率</span>
           <div class="effort-pills" style="margin-bottom:7px;">${schedKindPills}</div>
           <div style="display:flex;flex-direction:column;gap:6px;">
-            <input id="dotsSchedExprInp" class="clean-input mono" style="font-size:16px;" required placeholder="${escapeHtml(schedMeta.placeholder)}" value="${escapeHtml(d.schedule_expr || '')}" autocomplete="off">
+            <input id="dotsSchedExprInp" class="clean-input mono" required placeholder="${escapeHtml(schedMeta.placeholder)}" value="${escapeHtml(d.schedule_expr || '')}" autocomplete="off">
             <div class="effort-pills"><span style="font-size:11.5px;color:var(--ink-3);align-self:center;margin-right:2px;">快捷值：</span>${quickPills}</div>
           </div>
         </div>
@@ -4612,7 +4618,7 @@
         </div>
         <div>
           <label class="field-label" for="dotsQuotaGuardInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">额度保护阈值（%）</label>
-          <input id="dotsQuotaGuardInp" name="quota_guard_pct" type="number" inputmode="numeric" min="1" max="100" step="1" class="clean-input mono" style="font-size:16px;" placeholder="默认 90，留空关闭" value="${escapeHtml(d.quota_guard_pct === '' || d.quota_guard_pct == null ? '' : d.quota_guard_pct)}" autocomplete="off">
+          <input id="dotsQuotaGuardInp" name="quota_guard_pct" type="number" inputmode="numeric" min="1" max="100" step="1" class="clean-input mono" placeholder="默认 90，留空关闭" value="${escapeHtml(d.quota_guard_pct === '' || d.quota_guard_pct == null ? '' : d.quota_guard_pct)}" autocomplete="off">
           <small style="display:block;margin-top:4px;color:var(--ink-3);font-size:11.5px;line-height:1.45;">账号额度使用率达到该百分比时暂缓跳过本轮；默认 90%，留空或填 0 关闭额度保护。</small>
         </div>
         <div class="quota-actions" style="display:flex;justify-content:flex-end;gap:8px;margin-top:2px;">
@@ -5349,39 +5355,47 @@
     let ticker=null;
     function tick(){
       const hasCompact = Boolean(state.compactingThreads?.size);
-      if(!visiblePage()||!(hasCompact||state.threads.some(item=>item.running)||state.pcSessions.some(item=>item.running)||state.messages.some(item=>item.status==='streaming')))return;
+      const hasRunning = (state.threads||[]).some(item=>item.running) || (state.pcSessions||[]).some(item=>item.running);
+      const hasStreaming = (state.messages||[]).some(item=>item.status==='streaming');
+      const stream = $('chatStream');
+      // 思考计时器只挂在流式卡片内：用状态与末尾卡片类名 O(1) 判断，空闲时不触发任何全文档 DOM 扫描。
+      const hasThinkingTimer = hasStreaming || Boolean(stream?.lastElementChild?.matches?.('.turn-assistant.is-streaming'));
+      if(!visiblePage()||!(hasCompact||hasRunning||hasStreaming||hasThinkingTimer))return;
       if (typeof tickOverviewClock === 'function') tickOverviewClock();
       const nowMs=Date.now();
-      syncThinkingClocks($('chatStream'),nowMs);
-      for(const clock of document.querySelectorAll('[data-run-clock]'))updateClock(clock);
-      for(const timer of document.querySelectorAll('[data-msg-live-elapsed]')){
-        const article=timer.closest('[data-msg-idx]'),msg=state.messages[Number(article.dataset.msgIdx)];
-        const elapsedMs=msg?.created_at?Math.max(0,nowMs-msg.created_at*1000):Math.max(0,performance.now()-(cards.get(msg?.id)?.since??performance.now()));
-        const elapsed=fmtDuration(elapsedMs);
-        timer.textContent=elapsed;
-        const wait=article.querySelector('.pulse-wait time');
-        if(wait&&!wait.classList?.contains?.('pulse-wait-sec'))wait.textContent=elapsed;
-        updateThinkingWaitingClocks(article, elapsedMs);
-        const bar=article.querySelector('[data-live-status-bar="1"]');
-        if(bar){
-          const elEl=bar.querySelector('[data-live-bar-elapsed="1"]');
-          if(elEl){const nextElapsed=`已用 ${fmtZhDuration(elapsedMs,{integerUnderMin:true})}`;if(elEl.textContent!==nextElapsed)elEl.textContent=nextElapsed;}
-          const idleEl=bar.querySelector('[data-live-bar-idle="1"]');
-          if(idleEl && bar.dataset.liveShowIdle==='1'){
-            const progressAt=Math.max(Number(bar.dataset.liveProgress)||0, positive(msg?._lastProgressAt));
-            const threshold=Math.max(1,Number(bar.dataset.liveIdleThreshold)||10);
-            const idleSec=progressAt>0?Math.max(0,Math.floor((nowMs-progressAt)/1000)):0;
-            if(idleSec>=threshold){
-              const nextIdle=`距上次进展 ${fmtZhDuration(idleSec*1000,{integerUnderMin:true})}`;
-              if(idleEl.textContent!==nextIdle)idleEl.textContent=nextIdle;
-              if(idleEl.hidden)idleEl.hidden=false;
-            }else if(!idleEl.hidden){idleEl.hidden=true;idleEl.textContent='';}
+      if(stream){
+        syncThinkingClocks(stream,nowMs);
+        for(const timer of stream.querySelectorAll('[data-msg-live-elapsed]')){
+          const article=timer.closest('[data-msg-idx]'),msg=state.messages[Number(article.dataset.msgIdx)];
+          const elapsedMs=msg?.created_at?Math.max(0,nowMs-msg.created_at*1000):Math.max(0,performance.now()-(cards.get(msg?.id)?.since??performance.now()));
+          const elapsed=fmtDuration(elapsedMs);
+          timer.textContent=elapsed;
+          const wait=article.querySelector('.pulse-wait time');
+          if(wait&&!wait.classList?.contains?.('pulse-wait-sec'))wait.textContent=elapsed;
+          updateThinkingWaitingClocks(article, elapsedMs);
+          const bar=article.querySelector('[data-live-status-bar="1"]');
+          if(bar){
+            const elEl=bar.querySelector('[data-live-bar-elapsed="1"]');
+            if(elEl){const nextElapsed=`已用 ${fmtZhDuration(elapsedMs,{integerUnderMin:true})}`;if(elEl.textContent!==nextElapsed)elEl.textContent=nextElapsed;}
+            const idleEl=bar.querySelector('[data-live-bar-idle="1"]');
+            if(idleEl && bar.dataset.liveShowIdle==='1'){
+              const progressAt=Math.max(Number(bar.dataset.liveProgress)||0, positive(msg?._lastProgressAt));
+              const threshold=Math.max(1,Number(bar.dataset.liveIdleThreshold)||10);
+              const idleSec=progressAt>0?Math.max(0,Math.floor((nowMs-progressAt)/1000)):0;
+              if(idleSec>=threshold){
+                const nextIdle=`距上次进展 ${fmtZhDuration(idleSec*1000,{integerUnderMin:true})}`;
+                if(idleEl.textContent!==nextIdle)idleEl.textContent=nextIdle;
+                if(idleEl.hidden)idleEl.hidden=false;
+              }else if(!idleEl.hidden){idleEl.hidden=true;idleEl.textContent='';}
+            }
           }
         }
       }
+      const sidebar = $('threadList');
+      if(sidebar)for(const clock of sidebar.querySelectorAll('[data-run-clock]'))updateClock(clock);
       if (hasCompact) {
         const meta = state.compactingThreads.get(state.activeThreadId);
-        if (meta) for (const el of document.querySelectorAll('[data-compact-clock]')) el.textContent = compactElapsed(meta);
+        if (meta && stream) for (const el of stream.querySelectorAll('[data-compact-clock]')) el.textContent = compactElapsed(meta);
       }
     }
     function syncTicker(){

@@ -241,6 +241,10 @@ class AuthManager:
         self._cache_lock = threading.Lock()
         self._cache_rev: Any = None
         self._cache_state: dict[str, Any] = {}
+        # 同一 auth_revision 下缓存独立会话行，避免每个 HTTP 请求重复加写锁读盘。
+        self._session_cache_lock = threading.Lock()
+        self._session_cache_rev: Any = None
+        self._session_cache: dict[str, Any] = {}
         secret = db.get_setting("cookie_secret")
         if not secret:
             secret = secrets.token_hex(32)
@@ -268,8 +272,13 @@ class AuthManager:
                 "ON auth_sessions(auth_version, expires_at, revoked_at)"
             )
 
-    def _load_state(self) -> dict[str, Any]:
-        stamp = self.db.auth_revision() if hasattr(self.db, "auth_revision") else self.db.revision()
+    def _revision_stamp(self) -> Any:
+        """读取认证相关跨进程版本戳，供状态与会话缓存共同失效。"""
+        return self.db.auth_revision() if hasattr(self.db, "auth_revision") else self.db.revision()
+
+    def _load_state(self, stamp: Any = None) -> dict[str, Any]:
+        if stamp is None:
+            stamp = self._revision_stamp()
         with self._cache_lock:
             if self._cache_rev == stamp and self._cache_state:
                 return dict(self._cache_state)
@@ -292,10 +301,56 @@ class AuthManager:
             self._cache_state = state
         return dict(state)
 
+    def _invalidate_session_cache(self) -> None:
+        with self._session_cache_lock:
+            self._session_cache_rev = None
+            self._session_cache.clear()
+
     def _invalidate_cache(self) -> None:
         with self._cache_lock:
             self._cache_rev = None
             self._cache_state = {}
+        self._invalidate_session_cache()
+
+    def _session_cache_stamp(self, auth_stamp: Any) -> Any:
+        """会话缓存戳叠加原始 data_version，确保跨进程吊销立即可见。"""
+        revision_fn = getattr(self.db, "revision", None)
+        if callable(revision_fn):
+            try:
+                return (auth_stamp, revision_fn())
+            except Exception:
+                return (auth_stamp, None)
+        return (auth_stamp, None)
+
+    def _load_session_row(self, sid_hash: str, stamp: Any) -> tuple[str, int, float, Any] | None:
+        """按认证版本缓存 auth_sessions 行；吊销/登出与跨进程写入立即失效。"""
+        stamp = self._session_cache_stamp(stamp)
+        with self._session_cache_lock:
+            if self._session_cache_rev != stamp:
+                self._session_cache_rev = stamp
+                self._session_cache.clear()
+            if sid_hash in self._session_cache:
+                return self._session_cache[sid_hash]
+        with self.db._lock, self.db._connect() as conn:
+            row = conn.execute(
+                "SELECT username, auth_version, expires_at, revoked_at "
+                "FROM auth_sessions WHERE session_id_hash = ?",
+                (sid_hash,),
+            ).fetchone()
+        value = None
+        if row:
+            value = (
+                row["username"],
+                int(row["auth_version"] or 0),
+                float(row["expires_at"] or 0.0),
+                row["revoked_at"],
+            )
+        with self._session_cache_lock:
+            if self._session_cache_rev == stamp:
+                if len(self._session_cache) >= 1024 and sid_hash not in self._session_cache:
+                    self._session_cache.pop(next(iter(self._session_cache)))
+                self._session_cache[sid_hash] = value
+        return value
 
     def access_mode(self) -> str:
         return hub_config.get_access_mode()
@@ -370,6 +425,7 @@ class AuthManager:
                     "WHERE session_id_hash = ? AND revoked_at IS NULL AND expires_at > ?",
                     (now, sid_hash, now),
                 )
+            self._invalidate_session_cache()
             return cursor.rowcount > 0
         if tok.startswith("v2:") and self.is_cookie_valid(tok):
             self.revoke_all_sessions()
@@ -390,7 +446,8 @@ class AuthManager:
 
     def is_cookie_valid(self, token: str | None) -> bool:
         """校验浏览器会话 Cookie 是否有效。"""
-        cur = self._load_state()
+        stamp = self._revision_stamp()
+        cur = self._load_state(stamp)
         pass_hash = cur["pass_hash"]
         if not pass_hash:
             # password 模式下若尚未有有效散列，保守拒绝未认证访问。
@@ -404,18 +461,13 @@ class AuthManager:
                 return False
             sid_hash = hashlib.sha256(sid.encode("utf-8")).hexdigest()
             now = time.time()
-            with self.db._lock, self.db._connect() as conn:
-                row = conn.execute(
-                    "SELECT username, auth_version, expires_at, revoked_at "
-                    "FROM auth_sessions WHERE session_id_hash = ?",
-                    (sid_hash,),
-                ).fetchone()
+            row = self._load_session_row(sid_hash, stamp)
             return bool(
                 row
-                and row["revoked_at"] is None
-                and float(row["expires_at"] or 0.0) > now
-                and row["username"] == cur["username"]
-                and int(row["auth_version"] or 0) == int(cur["auth_version"])
+                and row[3] is None
+                and row[2] > now
+                and row[0] == cur["username"]
+                and int(row[1] or 0) == int(cur["auth_version"])
             )
         expected_v2 = self.make_cookie_token(cur)
         if hmac.compare_digest(tok, expected_v2):

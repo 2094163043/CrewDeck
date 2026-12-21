@@ -13,10 +13,12 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +37,11 @@ MONITOR_RO_ALT_HEADER = 'x-crewdeck-monitor-readonly'
 
 # 配额拉取超时（秒），避免副屏聚合被慢配额源拖垮；测试可 monkeypatch。
 MONITOR_QUOTA_TIMEOUT = 3.0
+
+# 副屏快照短 TTL 响应缓存：2.5 秒内复用同一数据源结果，避免高频轮询重复聚合。
+_MONITOR_SNAPSHOT_TTL = 2.5
+_MONITOR_SNAPSHOT_CACHE: dict[tuple, tuple[tuple, float, dict]] = {}
+_MONITOR_SNAPSHOT_CACHE_LOCK = threading.Lock()
 
 # 多账号配额总超时：冷缓存由接线层限时等待，此处兜底任意注入的数据源。
 MONITOR_MULTI_ACCOUNT_TIMEOUT = 3.2
@@ -771,27 +778,34 @@ def _safe_subagent_metadata(run: dict) -> dict:
 
 
 def _recent_terminal_subagents(db: Any, active_threads: list[dict], now: float) -> list[dict]:
-    """只读获取最近一分钟终态子代理；db 无专用查询时回退会话树，再回退空。"""
+    """只读获取最近一分钟终态子代理；专用查询不可用时才回退逐线程会话树。"""
     since = now - _RECENT_TERMINAL_SUBAGENT_WINDOW_SEC
     candidates: list[Any] = []
+    dedicated_ok = False
     query = getattr(db, 'list_recent_terminal_subagent_runs', None)
     if callable(query):
         try:
-            candidates = list(query(since=since, limit=200) or [])
+            result = query(since=since, limit=200)
+            if result is not None:
+                candidates = list(result)
+                dedicated_ok = True
         except Exception:
             candidates = []
-    tree_fn = getattr(db, 'list_thread_subagent_tree', None)
-    if callable(tree_fn):
-        for entry in active_threads:
-            try:
-                nodes = (tree_fn(entry['id']) or {}).get('nodes', {}).values()
-                # 真实 db 谱系节点不含 thread_id；必须补当前会话归属供回执路由使用。
-                candidates.extend(
-                    dict(node, thread_id=node.get('thread_id') or entry['id'])
-                    for node in nodes if isinstance(node, dict)
-                )
-            except Exception:
-                continue
+            dedicated_ok = False
+    # 仅在专用查询不存在、抛错或返回不可用结果时降级逐线程会话树，避免命中后仍 N+1。
+    if not dedicated_ok:
+        tree_fn = getattr(db, 'list_thread_subagent_tree', None)
+        if callable(tree_fn):
+            for entry in active_threads:
+                try:
+                    nodes = (tree_fn(entry['id']) or {}).get('nodes', {}).values()
+                    # 真实 db 谱系节点不含 thread_id；必须补当前会话归属供回执路由使用。
+                    candidates.extend(
+                        dict(node, thread_id=node.get('thread_id') or entry['id'])
+                        for node in nodes if isinstance(node, dict)
+                    )
+                except Exception:
+                    continue
     out: list[dict] = []
     seen: set[str] = set()
     for run in candidates:
@@ -1062,110 +1076,161 @@ async def build_monitor_snapshot(
     lan_readonly = str(os.environ.get('CREWDECK_MONITOR_READONLY_LAN') or os.environ.get('TAILAI_MONITOR_READONLY_LAN') or '').strip().lower() \
         in _LAN_TRUE_VALUES
 
-    # ---- 线程数据源：优先快照函数，回退 db ----
-    raw_threads: list[dict] = []
-    if threads_snapshot_fn is not None:
-        try:
-            raw_threads = _threads_from_raw(threads_snapshot_fn())
-        except Exception:
-            raw_threads = []
-    if not raw_threads and db is not None:
-        try:
-            snapshot = db.list_threads_with_last_messages(limit=40)
-            raw_threads = _threads_from_raw(snapshot)
-            # 直接回退 db 时也复用批量末条消息投影派生待办状态，避免副屏把
-            # 持久化 done 的失败/未完成计划或看门狗自动收尾误显示为已完成。
-            if raw_threads and hasattr(db, 'get_setting'):
-                last_messages = snapshot[1] if isinstance(snapshot, tuple) and len(snapshot) > 1 else None
-                try:
-                    inbox_core.decorate(db, raw_threads, last_messages=last_messages)
-                except Exception:
-                    # 派生失败仍保留原始线程元数据，避免副屏整块数据源被降级为空。
-                    pass
-        except Exception:
-            raw_threads = []
+    # ---- 短 TTL 响应缓存键：包含请求只读标记、槽位与各数据源对象身份 ----
+    cache_refs = (db, threads_snapshot_fn, quota_inspector, active_slot_fn, multi_account_quotas_fn)
+    cache_key = (
+        id(db), id(threads_snapshot_fn), id(quota_inspector), id(active_slot_fn),
+        id(multi_account_quotas_fn), slot, device_locked, lan_readonly,
+    )
+    with _MONITOR_SNAPSHOT_CACHE_LOCK:
+        cached = _MONITOR_SNAPSHOT_CACHE.get(cache_key)
+        if (cached is not None
+                and all(one is two for one, two in zip(cached[0], cache_refs))
+                and time.monotonic() - cached[1] < _MONITOR_SNAPSHOT_TTL):
+            return copy.deepcopy(cached[2])
 
-    # 全量线程映射（id -> 行），供接力标题/状态映射与活跃过滤共用
-    thread_map: dict[str, dict] = {str(t.get('id')): t for t in raw_threads if t.get('id')}
+    # ---- 同步 DB 聚合放入工作线程，避免阻塞事件循环 ----
+    def _collect_db_state() -> dict:
+        raw_threads_local: list[dict] = []
+        if threads_snapshot_fn is not None:
+            try:
+                raw_threads_local = _threads_from_raw(threads_snapshot_fn())
+            except Exception:
+                raw_threads_local = []
+        if not raw_threads_local and db is not None:
+            try:
+                snapshot = db.list_threads_with_last_messages(limit=40)
+                raw_threads_local = _threads_from_raw(snapshot)
+                # 直接回退 db 时也复用批量末条消息投影派生待办状态，避免副屏把
+                # 持久化 done 的失败/未完成计划或看门狗自动收尾误显示为已完成。
+                if raw_threads_local and hasattr(db, 'get_setting'):
+                    last_messages = snapshot[1] if isinstance(snapshot, tuple) and len(snapshot) > 1 else None
+                    try:
+                        inbox_core.decorate(db, raw_threads_local, last_messages=last_messages)
+                    except Exception:
+                        # 派生失败仍保留原始线程元数据，避免副屏整块数据源被降级为空。
+                        pass
+            except Exception:
+                raw_threads_local = []
 
-    # 活跃线程过滤 + 排序 + 截断到 24 条
-    active_rows = [t for t in raw_threads if _is_thread_active(t, now)]
-    active_rows.sort(key=lambda t: _thread_sort_key(t, now))
-    active_rows = active_rows[:_MAX_ACTIVE_THREADS]
+        # 全量线程映射（id -> 行），供接力标题/状态映射与活跃过滤共用
+        thread_map_local: dict[str, dict] = {str(t.get('id')): t for t in raw_threads_local if t.get('id')}
+        active_rows_local = [t for t in raw_threads_local if _is_thread_active(t, now)]
+        active_rows_local.sort(key=lambda t: _thread_sort_key(t, now))
+        active_rows_local = active_rows_local[:_MAX_ACTIVE_THREADS]
 
-    # ---- 活跃子代理（逐线程查询，单项异常降级为空） ----
-    def _subagents_for(thread_id: str) -> list[dict]:
-        try:
-            runs = db.list_running_subagent_runs_for_thread(thread_id) or []
-        except Exception:
-            return []
-        out: list[dict] = []
-        for run in runs[:_MAX_SUBAGENTS_PER_THREAD]:
-            if not isinstance(run, dict):
-                continue
-            safe = _safe_subagent_metadata(run)
-            out.append({
-                'id': str(run.get('id') or ''),
-                'harness': str(run.get('harness') or run.get('harness_name') or ''),
-                'model': _sanitize_preview(run.get('model'), 80),
-                'status': str(run.get('status') or ''),
-                'round_index': _as_int(run.get('round_index')),
-                'max_rounds': _as_int(run.get('max_rounds')),
-                'task_preview': _sanitize_preview(run.get('task') or run.get('task_preview'), 90),
-                'tool_count': _as_int(run.get('tool_count')),
-                'duration_ms': _as_int(run.get('duration_ms')),
-                'updated_at': _as_float(run.get('updated_at')),
-                **safe,
+        # ---- 活跃子代理（逐线程查询，单项异常降级为空） ----
+        def _subagents_for(thread_id: str) -> list[dict]:
+            try:
+                runs = db.list_running_subagent_runs_for_thread(thread_id) or []
+            except Exception:
+                return []
+            out: list[dict] = []
+            for run in runs[:_MAX_SUBAGENTS_PER_THREAD]:
+                if not isinstance(run, dict):
+                    continue
+                safe = _safe_subagent_metadata(run)
+                out.append({
+                    'id': str(run.get('id') or ''),
+                    'harness': str(run.get('harness') or run.get('harness_name') or ''),
+                    'model': _sanitize_preview(run.get('model'), 80),
+                    'status': str(run.get('status') or ''),
+                    'round_index': _as_int(run.get('round_index')),
+                    'max_rounds': _as_int(run.get('max_rounds')),
+                    'task_preview': _sanitize_preview(run.get('task') or run.get('task_preview'), 90),
+                    'tool_count': _as_int(run.get('tool_count')),
+                    'duration_ms': _as_int(run.get('duration_ms')),
+                    'updated_at': _as_float(run.get('updated_at')),
+                    **safe,
+                })
+            return out
+
+        active_threads_local: list[dict] = []
+        for row in active_rows_local:
+            tid = str(row.get('id'))
+            updated_at = _as_float(row.get('updated_at'))
+            running = _as_bool(row.get('running'))
+            awaiting = _thread_awaiting(row)
+            needs_confirm = _thread_needs_confirm(row)
+            subagents = _subagents_for(tid)
+            active_threads_local.append({
+                'id': tid,
+                'title': str(row.get('title') or ''),
+                'engine': _thread_engine(row),
+                'model': _thread_model(row),
+                'status': _thread_status(row),
+                'running': running,
+                'awaiting_input': awaiting,
+                'needs_confirm': needs_confirm,
+                'pending_question_title': truncate_text(row.get('pending_question_title') or '', 120),
+                'queued_count': _as_int(row.get('queued_count')),
+                'updated_at': updated_at,
+                'is_live': bool(running or awaiting or needs_confirm),
+                'last_started_at': _as_float(row.get('last_started_at')),
+                'last_done_at': _as_float(row.get('last_done_at')),
+                'last_duration_ms': _as_int(row.get('last_duration_ms')),
+                'elapsed_sec': _as_int(max(0.0, now - updated_at)) if running else 0,
+                'current_tool': truncate_text(row.get('current_tool') or '', 120),
+                'subagents': subagents,
             })
-        return out
 
-    active_threads: list[dict] = []
-    for row in active_rows:
-        tid = str(row.get('id'))
-        updated_at = _as_float(row.get('updated_at'))
-        running = _as_bool(row.get('running'))
-        awaiting = _thread_awaiting(row)
-        needs_confirm = _thread_needs_confirm(row)
-        subagents = _subagents_for(tid)
-        active_threads.append({
-            'id': tid,
-            'title': str(row.get('title') or ''),
-            'engine': _thread_engine(row),
-            'model': _thread_model(row),
-            'status': _thread_status(row),
-            'running': running,
-            'awaiting_input': awaiting,
-            'needs_confirm': needs_confirm,
-            'pending_question_title': truncate_text(row.get('pending_question_title') or '', 120),
-            'queued_count': _as_int(row.get('queued_count')),
-            'updated_at': updated_at,
-            'is_live': bool(running or awaiting or needs_confirm),
-            'last_started_at': _as_float(row.get('last_started_at')),
-            'last_done_at': _as_float(row.get('last_done_at')),
-            'last_duration_ms': _as_int(row.get('last_duration_ms')),
-            'elapsed_sec': _as_int(max(0.0, now - updated_at)) if running else 0,
-            'current_tool': truncate_text(row.get('current_tool') or '', 120),
-            'subagents': subagents,
-        })
+        # ---- 最近 60 秒终态子代理（独立安全字段，不混入运行中列表） ----
+        recent_terminal_local = _recent_terminal_subagents(db, active_threads_local, now)
 
-    # ---- 最近 60 秒终态子代理（独立安全字段，不混入运行中列表） ----
-    recent_terminal_subagents = _recent_terminal_subagents(db, active_threads, now)
+        # ---- 接力规则 ----
+        relay_rows_local: list[dict] = []
+        waiting_summary_local: dict[str, dict] = {}
+        try:
+            list_relays = getattr(db, 'list_thread_relays', None)
+            if callable(list_relays):
+                relay_rows_local = [dict(r) for r in (list_relays(limit=30) or []) if isinstance(r, dict)]
+        except Exception:
+            relay_rows_local = []
+        try:
+            waiting_fn = getattr(db, 'list_waiting_relay_summary_map', None)
+            if callable(waiting_fn):
+                waiting_summary_local = dict(waiting_fn() or {})
+        except Exception:
+            waiting_summary_local = {}
 
-    # ---- 接力规则 ----
-    relay_rows: list[dict] = []
-    waiting_summary_map: dict[str, dict] = {}
+        # ---- 审批（白名单提取，绝不透传 payload 原文） ----
+        approval_rows_local: list[dict] = []
+        try:
+            list_approvals = getattr(db, 'list_action_approvals', None)
+            if callable(list_approvals):
+                approval_rows_local = [
+                    dict(a) for a in (list_approvals(status='pending', limit=30) or [])
+                    if isinstance(a, dict)
+                ]
+        except Exception:
+            approval_rows_local = []
+        return {
+            'raw_threads': raw_threads_local,
+            'thread_map': thread_map_local,
+            'active_rows': active_rows_local,
+            'active_threads': active_threads_local,
+            'recent_terminal_subagents': recent_terminal_local,
+            'relay_rows': relay_rows_local,
+            'waiting_summary_map': waiting_summary_local,
+            'approval_rows': approval_rows_local,
+        }
+
     try:
-        list_relays = getattr(db, 'list_thread_relays', None)
-        if callable(list_relays):
-            relay_rows = [dict(r) for r in (list_relays(limit=30) or []) if isinstance(r, dict)]
+        db_state = await asyncio.to_thread(_collect_db_state)
     except Exception:
-        relay_rows = []
-    try:
-        waiting_fn = getattr(db, 'list_waiting_relay_summary_map', None)
-        if callable(waiting_fn):
-            waiting_summary_map = dict(waiting_fn() or {})
-    except Exception:
-        waiting_summary_map = {}
+        db_state = {
+            'raw_threads': [], 'thread_map': {}, 'active_rows': [], 'active_threads': [],
+            'recent_terminal_subagents': [], 'relay_rows': [], 'waiting_summary_map': {},
+            'approval_rows': [],
+        }
+    raw_threads = db_state['raw_threads']
+    thread_map = db_state['thread_map']
+    active_rows = db_state['active_rows']
+    active_threads = db_state['active_threads']
+    recent_terminal_subagents = db_state['recent_terminal_subagents']
+    relay_rows = db_state['relay_rows']
+    waiting_summary_map = db_state['waiting_summary_map']
+    approval_rows = db_state['approval_rows']
 
     waiting_relays_count = len(waiting_summary_map) or sum(
         1 for r in relay_rows if str(r.get('status') or '') == 'waiting'
@@ -1238,18 +1303,6 @@ async def build_monitor_snapshot(
                 'to_label': downstream_brief['title'],
                 'status': status,
             })
-
-    # ---- 审批（白名单提取，绝不透传 payload 原文） ----
-    approval_rows: list[dict] = []
-    try:
-        list_approvals = getattr(db, 'list_action_approvals', None)
-        if callable(list_approvals):
-            approval_rows = [
-                dict(a) for a in (list_approvals(status='pending', limit=30) or [])
-                if isinstance(a, dict)
-            ]
-    except Exception:
-        approval_rows = []
 
     alerts: list[dict] = []
     recent_events: list[dict] = []
@@ -1524,7 +1577,7 @@ async def build_monitor_snapshot(
         'streams': streams,
     }
 
-    return {
+    result = {
         'ok': True,
         'server_ts': now,
         'server_time_utc8': _utc8_str(now),
@@ -1550,6 +1603,11 @@ async def build_monitor_snapshot(
         'recent_events': recent_events,
         'orbit': orbit,
     }
+    with _MONITOR_SNAPSHOT_CACHE_LOCK:
+        if len(_MONITOR_SNAPSHOT_CACHE) >= 8 and cache_key not in _MONITOR_SNAPSHOT_CACHE:
+            _MONITOR_SNAPSHOT_CACHE.pop(next(iter(_MONITOR_SNAPSHOT_CACHE)))
+        _MONITOR_SNAPSHOT_CACHE[cache_key] = (cache_refs, time.monotonic(), copy.deepcopy(result))
+    return result
 
 
 # ---------------------------------------------------------------------------

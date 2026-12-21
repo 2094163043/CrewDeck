@@ -39,6 +39,42 @@ def test_modified_js_sources_pass_node_check():
         assert result.returncode == 0, f"{rel} 语法检查失败：\n{result.stderr}"
 
 
+def test_usage_analytics_source_contracts():
+    state_src = (ROOT / "static/src/00_state_markdown.js").read_text(encoding="utf-8")
+    usage_src = (ROOT / "static/src/30_usage_analytics.js").read_text(encoding="utf-8")
+    live_src = (ROOT / "static/src/50_live_sessions.js").read_text(encoding="utf-8")
+    events_src = (ROOT / "static/src/90_events_init.js").read_text(encoding="utf-8")
+
+    # 1) 初始状态与本地快照恢复都必须显式标记统计过期；quotas_only 预热不得清脏。
+    assert "usageAnalyticsStale: true" in state_src
+    assert state_src.count("state.usageAnalyticsStale = true") >= 1
+    assert "quotas_only === true" in usage_src
+    assert "state.usageAnalyticsStale = true" in usage_src
+    assert "state.usageAnalyticsStale" in usage_src[usage_src.index("async function openUsageSheet"):usage_src.index("async function refreshUsageAnalyticsOnly")]
+
+    # 2) 多账号日用量匹配：严禁无条件 pool.length===1 串号，并兼容 default/__untracked__。
+    match_body = usage_src[usage_src.index("function findUsageAccountRowInDay"):usage_src.index("function usageSeriesRowToUsage")]
+    assert "if (multiAccount) return null;" in match_body
+    assert "pool.length === 1 && isUntracked(rowId(pool[0]))" in match_body
+    assert "__untracked__" in match_body
+    assert "if (pool.length === 1) return pool[0];" not in match_body
+
+    # 3) 30 天派生 7 天保留 reasoning_tokens/cost_known，且 today_tokens 校验末日等于今日键。
+    assert "reasoning_tokens" in usage_src[usage_src.index("function deriveUsageBreakdown"):usage_src.index("function resolveCachedUsageAnalytics")]
+    assert "if (item.cost_known === true) row.cost_known = true;" in usage_src
+    resolve_body = usage_src[usage_src.index("function resolveCachedUsageAnalytics"):usage_src.index("let usageDaysAbort")]
+    assert "normalizeUsageDayKey(lastDay?.date, todayKey) === todayKey" in resolve_body
+
+    # 4) 日期键与全局栏时区跟随 state.timezone，跨端事件同步置脏并节流静默刷新。
+    assert "usageTimezoneConfig" in usage_src and "Intl.DateTimeFormat" in usage_src
+    assert "usageTimezoneOffsetLabel(nowMs)" in usage_src
+    assert "function scheduleUsageAnalyticsRefresh" in usage_src
+    assert "state.usageAnalyticsStale = true;" in live_src
+    assert "scheduleUsageAnalyticsRefresh" in live_src
+    assert "state.usageAnalyticsStale = true;" in events_src
+    assert "scheduleUsageAnalyticsRefresh" in events_src
+
+
 NODE_SWR_SCRIPT = r'''
 'use strict';
 const assert = require('node:assert/strict');

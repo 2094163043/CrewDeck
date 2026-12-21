@@ -100,7 +100,9 @@ html, body {
 }
 body { display: flex; flex-direction: column; min-height: 100dvh; height: 100dvh; }
 a { color: var(--run); text-decoration: none; }
+@media (hover: hover) and (pointer: fine) {
 a:hover { text-decoration: underline; }
+}
 button { font: inherit; color: inherit; touch-action: manipulation; }
 .mono, .mon-clock, .mon-kpi-num, .mon-elapsed, .q-num, .event-ts, .job-time, .hud-ring-remaining {
   font-variant-numeric: tabular-nums;
@@ -139,7 +141,9 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
   cursor: pointer;
   white-space: nowrap;
 }
+@media (hover: hover) and (pointer: fine) {
 .mon-lock-badge:hover { border-color: var(--ok); color: var(--ok); }
+}
 .mon-lock-ico { width: 8px; height: 8px; border: 1.4px solid currentColor; border-radius: 2px; position: relative; }
 .mon-lock-ico::before {
   content: '';
@@ -177,7 +181,9 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
   font-size: 12px;
   cursor: pointer;
 }
+@media (hover: hover) and (pointer: fine) {
 .mon-lock-card-actions a:hover { border-color: var(--run); text-decoration: none; }
+}
 
 .mon-seg {
   position: relative;
@@ -236,7 +242,9 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
   white-space: nowrap;
   cursor: pointer;
 }
+@media (hover: hover) and (pointer: fine) {
 .mon-top-btn:hover { border-color: var(--line-strong); color: var(--fg); text-decoration: none; }
+}
 .mon-main-link { display: inline-flex; align-items: center; }
 
 /* 断连提示 */
@@ -348,12 +356,16 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
 .job-card.is-running::before { animation: stripePulse 2s ease-in-out infinite; }
 .job-card.is-live { border-color: var(--line-strong); background: var(--card-2); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04); }
 .job-card.is-history { opacity: 0.82; }
+@media (hover: hover) and (pointer: fine) {
 .job-card.is-history:hover { opacity: 1; }
+}
 @keyframes stripePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.48; } }
 .job-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .job-title { flex: 1; min-width: 0; overflow: hidden; color: var(--fg); font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .job-title a { color: inherit; }
+@media (hover: hover) and (pointer: fine) {
 .job-title a:hover { color: var(--run); text-decoration: none; }
+}
 .job-status-pill { display: inline-flex; align-items: center; flex: 0 0 auto; height: 21px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--card); color: var(--fg-dim); font-size: 10.5px; font-weight: 550; white-space: nowrap; }
 .job-status-pill.is-running { border-color: var(--run); background: var(--run-soft); color: var(--run); }
 .job-status-pill.is-ok { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
@@ -438,7 +450,9 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
 .alert-item.sev-medium .alert-dot { background: var(--warn); }
 @keyframes monBreath { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.8); } }
 .alert-open { flex: 0 0 auto; padding: 3px 8px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--fg-dim); font-size: 11px; white-space: nowrap; }
+@media (hover: hover) and (pointer: fine) {
 .alert-open:hover { border-color: var(--run); color: var(--run); text-decoration: none; }
+}
 
 /* 模型服务额度 */
 .quota-item { display: flex; align-items: center; gap: 12px; padding: 8px 2px; border-bottom: 1px solid var(--line); }
@@ -605,6 +619,18 @@ body.mon-paused *, body.mon-paused *::before, body.mon-paused *::after { animati
   #freshness { display: none; }
   .subagent-meta { display: none; }
   .alert-open { padding: 3px 6px; }
+}
+
+/* 小控件克制按压反馈：仅紧凑按钮微缩，大卡片与宽行不缩放 */
+@media (prefers-reduced-motion: no-preference) {
+  .mon-lock-badge, .mon-lock-card-actions a, .mon-lock-card-actions button,
+  .seg-btn, .mon-top-btn, .alert-open {
+    transition: transform 80ms ease-out, background-color 80ms ease-out, border-color 80ms ease-out, color 80ms ease-out;
+  }
+  .mon-lock-badge:active, .mon-lock-card-actions a:active, .mon-lock-card-actions button:active,
+  .seg-btn:active, .mon-top-btn:active, .alert-open:active {
+    transform: scale(0.96);
+  }
 }
 
 /* 减少动态效果：保留清晰静态构图 */

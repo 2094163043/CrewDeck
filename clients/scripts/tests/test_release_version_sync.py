@@ -16,7 +16,7 @@ MANIFEST_SPEC = importlib.util.spec_from_file_location(
 )
 generate_manifest = importlib.util.module_from_spec(MANIFEST_SPEC)
 MANIFEST_SPEC.loader.exec_module(generate_manifest)
-EXPECTED_VERSION = "1.4.1"
+EXPECTED_VERSION = "1.4.2"
 EXPECTED_ANDROID_VERSION_CODE = str(generate_manifest.compute_android_version_code(EXPECTED_VERSION))
 EXPECTED_PUBKEY = (
     "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNFNEQ1N0Q4NEEzNDU2ODEK"
@@ -37,8 +37,8 @@ def _one_match(pattern: str, text: str, label: str) -> re.Match:
 class ReleaseVersionSyncTests(unittest.TestCase):
     """发布版本与兼容契约的标准 unittest 回归用例。"""
 
-    def test_six_client_versions_are_1_4_1(self):
-        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.4.1。"""
+    def test_six_client_versions_are_1_4_2(self):
+        """桌面三份配置与 Android/iOS/HarmonyOS 版本统一为 1.4.2。"""
         pkg_version = json.loads(_read("desktop/package.json"))["version"]
         conf_version = json.loads(_read("desktop/src-tauri/tauri.conf.json"))["version"]
         cargo_version = _one_match(
@@ -83,9 +83,9 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertEqual(cargo_version, EXPECTED_VERSION)
         self.assertEqual(android_name, EXPECTED_VERSION)
         self.assertEqual(android_code, EXPECTED_ANDROID_VERSION_CODE)
-        self.assertEqual(EXPECTED_ANDROID_VERSION_CODE, "1040199")
+        self.assertEqual(EXPECTED_ANDROID_VERSION_CODE, "1040299")
         self.assertEqual(set(ios_versions), {EXPECTED_VERSION})
-        self.assertEqual(ios_build, "8")
+        self.assertEqual(ios_build, "9")
         self.assertEqual(harmony_name, EXPECTED_VERSION)
         self.assertEqual(harmony_code, EXPECTED_ANDROID_VERSION_CODE)
         self.assertEqual(harmony_packages, [EXPECTED_VERSION, EXPECTED_VERSION])
@@ -182,9 +182,9 @@ class ReleaseVersionSyncTests(unittest.TestCase):
                 self.assertNotIn("--ignore-glob", line, "%s 仍存在隐私审计忽略项" % path.name)
 
     def test_release_defaults_and_build_matrix_cover_desktop_and_android(self):
-        """发布默认标签为 v1.4.1，桌面五产物与 Android 均自动构建。"""
+        """发布默认标签为 v1.4.2，桌面五产物与 Android 均自动构建。"""
         text = RELEASE_YML.read_text(encoding="utf-8")
-        self.assertIn("default: 'v1.4.1'", text)
+        self.assertIn("default: 'v1.4.2'", text)
         self.assertIn('needs.metadata.outputs.version', text)
         self.assertNotIn("v1.0.0", text)
         for marker in (
@@ -209,7 +209,7 @@ class ReleaseVersionSyncTests(unittest.TestCase):
         self.assertIn("dpkg-deb -c", text)
 
     def test_ci_covers_release_backend_modules_and_frontend_assets(self):
-        """CI 显式覆盖 v1.4.1 核心模块、本地文件前端与隐私审计。"""
+        """CI 显式覆盖 v1.4.2 核心模块、本地文件前端与隐私审计。"""
         text = CI_YML.read_text(encoding="utf-8")
         for marker in (
             "modules/account_concurrency.py",

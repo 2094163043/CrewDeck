@@ -42,6 +42,8 @@
   const imDraftStore = new Map();
   const imClearFlags = new Map();
   const imDirtyFields = new Set();
+  const imCustomRouteState = new Map();
+  const imPermissionLabels = { delegate: '主审子做', auto: '读写执行', plan: '只读规划' };
   const imFormLabels = { wechat: '个人微信', feishu: '飞书', telegram: 'Telegram', defaults: 'IM 默认对话路由' };
 
   function imEscape(value) {
@@ -147,14 +149,73 @@
     const scope = instance.push_scope === 'all' ? 'all' : instance.push_scope === 'off' ? 'off' : 'bound_only';
     return ({ bound_only: '仅本通道对话', all: '全站网页通知', off: '关闭主动推送' })[scope];
   }
+  function imPermissionLabel(value) {
+    return imPermissionLabels[String(value || '')] || imPermissionLabels.auto;
+  }
+  // 判断实例是否保存过显式单独指定；与顶层默认值相同的字段视为继承，避免误判为自定义。
+  function imHasSavedCustomRoute(instance) {
+    const route = instance?.route_defaults || {};
+    const defaults = imConfig().defaults || {};
+    const engine = String(route.engine || 'auto');
+    if (engine && engine !== 'auto' && engine !== String(defaults.engine || 'auto')) return true;
+    if (route.model && String(route.model) !== String(defaults.model || '')) return true;
+    if (route.effort && String(route.effort) !== String(defaults.effort || '')) return true;
+    if (route.workspace_dir && String(route.workspace_dir) !== String(defaults.workspace_dir || '')) return true;
+    const permission = String(route.permission_mode || 'auto');
+    if (permission && permission !== 'auto' && permission !== String(defaults.permission_mode || 'auto')) return true;
+    if (route.account_mode === 'fixed' && String(defaults.account_mode || 'auto') !== 'fixed') return true;
+    return false;
+  }
+  function imCustomRouteOpen(instance) {
+    const id = String(instance?.id || '');
+    if (imCustomRouteState.has(id)) return Boolean(imCustomRouteState.get(id));
+    return imHasSavedCustomRoute(instance);
+  }
+  // 将模型 ID 解析为服务声明中的可读名称，找不到时保留原值。
+  function imModelLabel(spec, modelId) {
+    const id = String(modelId || '').trim();
+    if (!id) return '';
+    const rows = [...(spec?.preset_models || []), ...(spec?.models || []), ...(spec?.available_models || [])];
+    const found = rows.find(row => String(typeof row === 'string' ? row : row?.id || row?.model || '').trim() === id);
+    if (found && typeof found !== 'string') return String(found.label || found.name || id);
+    return id;
+  }
+  // 读取网页对话当前选择，生成不含内部字段名的人类可读摘要。
+  function imCurrentWebSummary() {
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const engineId = String(store.selectedEngine || '').trim();
+    const engines = Array.isArray(store.engines) ? store.engines : [];
+    const engineRow = engineId ? (engines.find(item => item && String(item.id) === engineId) || imEngineSpec(engineId) || {}) : {};
+    const engineName = String(engineRow.name || engineRow.title || '').trim();
+    const modelLabel = imModelLabel(engineRow, store.selectedModel);
+    const parts = [];
+    if (engineName) parts.push(engineName);
+    if (modelLabel) parts.push(modelLabel);
+    const modeLabel = imPermissionLabels[String(store.permissionMode || '')];
+    if (modeLabel) parts.push(modeLabel);
+    if (!parts.length) return '与网页对话保持一致';
+    return `当前：${parts.join(' · ')}`;
+  }
   function imRouteSummary(instance) {
+    if (!imCustomRouteOpen(instance)) return '跟随网页当前设置';
     const route = instance.route_defaults || {};
-    return `${route.engine || 'auto'} · ${route.model || '默认模型'} · ${route.permission_mode || 'auto'}`;
+    const engine = String(route.engine || 'auto');
+    const engineOptions = imEngineOptions();
+    let engineLabel = engineOptions.find(([id]) => id === engine)?.[1] || '';
+    if (!engineLabel) engineLabel = engine === 'auto' ? '跟随网页当前服务' : engine;
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const specEngine = engine === 'auto' ? String(store.selectedEngine || '') : engine;
+    const modelLabel = imModelLabel(imEngineSpec(specEngine), route.model) || '默认模型';
+    const modeLabel = imPermissionLabel(route.permission_mode);
+    return `${engineLabel} · ${modelLabel} · ${modeLabel}`;
+  }
+  function imRouteTagSummary(instance) {
+    return imCustomRouteOpen(instance) ? imRouteSummary(instance) : '跟随网页设置';
   }
   function renderImInstanceBar() {
     return `<div class="im-instance-bar" role="tablist" aria-label="IM 实例">${imInstances().map(instance => {
       const state = imRuntimeState(instance), active = instance.id === imActive()?.id;
-      return `<button type="button" role="tab" class="im-instance-tab${active ? ' is-active' : ''}" data-im-tab="${imEscape(instance.id)}" aria-selected="${active}"><span class="im-tab-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><span class="im-tab-copy"><span class="im-tab-name">${imEscape(instance.name || imChannelNames[instance.type])}</span><span class="im-tab-state"><i class="im-dot ${state.dot}"></i>${imEscape(state.label)}</span><span class="im-route-tag">${imEscape(imRouteSummary(instance))}</span></span></button>`;
+      return `<button type="button" role="tab" class="im-instance-tab${active ? ' is-active' : ''}" data-im-tab="${imEscape(instance.id)}" aria-selected="${active}"><span class="im-tab-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><span class="im-tab-copy"><span class="im-tab-name">${imEscape(instance.name || imChannelNames[instance.type])}</span><span class="im-tab-state"><i class="im-dot ${state.dot}"></i>${imEscape(state.label)}</span><span class="im-route-tag">${imEscape(imRouteTagSummary(instance))}</span></span></button>`;
     }).join('')}</div><div class="im-add-row">${imChannelOrder.map(type => `<button type="button" class="soft-btn is-sm" data-im-action="add" data-im-channel="${type}">+ 新增${imChannelNames[type]}</button>`).join('')}</div>`;
   }
   function imSwitch(instance, field, label) {
@@ -175,10 +236,13 @@
   function imEngineOptions() {
     const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
     const engines = Array.isArray(store.engines) ? store.engines : [];
-    return [['auto', '自动跟随主力引擎'], ...engines.filter(item => item && item.id).map(item => [String(item.id), item.name || item.title || String(item.id)])];
+    return [['auto', '跟随网页当前服务'], ...engines.filter(item => item && item.id).map(item => [String(item.id), item.name || item.title || String(item.id)])];
   }
   function imModelOptions(engine) {
-    const spec = imEngineSpec(engine === 'auto' ? '' : engine), values = [];
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    // 选择跟随网页服务时，回退到网页当前已选服务读取模型列表。
+    const target = engine === 'auto' ? String(store.selectedEngine || '') : String(engine || '');
+    const spec = imEngineSpec(target), values = [];
     const append = row => {
       const id = String(typeof row === 'string' ? row : row?.id || row?.model || '').trim();
       if (!id || values.some(item => item[0] === id)) return;
@@ -190,14 +254,15 @@
   }
   function imAccountOptions(engine) {
     const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
-    const spec = imEngineSpec(engine === 'auto' ? '' : engine), values = [];
+    const target = engine === 'auto' ? String(store.selectedEngine || '') : String(engine || '');
+    const spec = imEngineSpec(target), values = [];
     const append = row => {
       const id = String(row?.id || row?.account_id || row?.account || '').trim();
       if (!id || values.some(item => item[0] === id)) return;
       values.push([id, String(row.label || row.name || row.account_label || id)]);
     };
     for (const row of spec.accounts || []) append(row);
-    const group = store.engineAccounts?.[engine];
+    const group = store.engineAccounts?.[target];
     for (const row of group?.items || group?.accounts || []) append(row);
     return values;
   }
@@ -210,6 +275,7 @@
   }
   function renderImRoute(instance) {
     const route = instance.route_defaults || {}, engine = String(route.engine || 'auto');
+    const customOpen = imCustomRouteOpen(instance);
     const models = imModelOptions(engine), accounts = imAccountOptions(engine);
     const engineOptions = imEngineOptions();
     if (engine !== 'auto' && !engineOptions.some(([id]) => id === engine)) engineOptions.push([engine, `${engine}（当前不可用）`]);
@@ -219,15 +285,17 @@
     if (workspace && !workspaces.some(([id]) => id === workspace)) workspaces.push([workspace, workspace]);
     const permission = ['auto', 'plan', 'delegate'].includes(route.permission_mode) ? route.permission_mode : 'auto';
     const accountMode = route.account_mode === 'fixed' ? 'fixed' : 'auto';
-    return `<section class="im-route-section" aria-labelledby="${imTitleId(instance.id)}Route"><div class="im-section-head"><h6 id="${imTitleId(instance.id)}Route">模型与干活方式</h6><span class="im-route-summary">${imEscape(imRouteSummary(instance))}</span></div><div class="im-route-grid">
-      <label class="im-field"><span class="im-field-label">对话引擎</span><select class="clean-input" name="route_engine" data-im-input="route_engine">${imOptions(engineOptions, engine)}</select></label>
-      <label class="im-field"><span class="im-field-label">模型</span><select class="clean-input" name="route_model" data-im-input="route_model" data-im-model-select>${imOptions(models, route.model, '跟随引擎默认模型')}</select><input class="clean-input im-custom-model" name="route_model_custom" value="" placeholder="或手工输入模型 ID" autocomplete="off" data-im-input="route_model_custom" /></label>
-      <label class="im-field"><span class="im-field-label">思考深度</span><select class="clean-input" name="route_effort" data-im-input="route_effort">${imOptions(['', 'low', 'medium', 'high', 'xhigh'].map(id => [id, id ? id : '默认']), route.effort)}</select></label>
-      <label class="im-field"><span class="im-field-label">干活方式</span><select class="clean-input" name="route_permission_mode" data-im-input="route_permission_mode">${imOptions([['delegate', 'delegate · 主审子做'], ['auto', 'auto · 读写执行'], ['plan', 'plan · 只读规划']], permission)}</select></label>
-      <label class="im-field im-field-wide"><span class="im-field-label">工作区</span><select class="clean-input" name="route_workspace_dir" data-im-input="route_workspace_dir">${imOptions(workspaces, workspace, workspaces.length ? '跟随全局默认工作区' : '暂无可用工作区')}</select></label>
+    const summary = customOpen ? imRouteSummary(instance) : `跟随网页当前设置（${imCurrentWebSummary()}）`;
+    const effortOptions = [['', '默认'], ['low', '低 (low)'], ['medium', '中 (medium)'], ['high', '高 (high)'], ['xhigh', '极高 (xhigh)']];
+    return `<section class="im-route-section" aria-labelledby="${imTitleId(instance.id)}Route"><div class="im-section-head"><div class="im-route-head-copy"><h6 id="${imTitleId(instance.id)}Route">模型与执行模式</h6><span class="im-route-summary">${imEscape(summary)}</span></div><div class="im-cap-item im-route-switch"><span class="im-cap-label">单独指定模型与模式</span><button type="button" class="setting-switch" role="switch" aria-checked="${customOpen}" aria-label="单独指定模型与模式" data-im-action="toggle-custom-route"><span class="switch-thumb"></span></button></div></div><div class="im-route-body" data-im-route-body${customOpen ? '' : ' hidden'}><div class="im-route-grid">
+      <label class="im-field"><span class="im-field-label">模型服务</span><select class="clean-input" name="route_engine" data-im-input="route_engine">${imOptions(engineOptions, engine)}</select></label>
+      <label class="im-field"><span class="im-field-label">模型</span><select class="clean-input" name="route_model" data-im-input="route_model" data-im-model-select>${imOptions(models, route.model, '默认模型')}</select><input class="clean-input im-custom-model" name="route_model_custom" value="" placeholder="或手工输入模型 ID" autocomplete="off" data-im-input="route_model_custom" /></label>
+      <label class="im-field"><span class="im-field-label">思考深度</span><select class="clean-input" name="route_effort" data-im-input="route_effort">${imOptions(effortOptions, route.effort)}</select></label>
+      <label class="im-field"><span class="im-field-label">执行模式</span><select class="clean-input" name="route_permission_mode" data-im-input="route_permission_mode">${imOptions([['delegate', '主审子做'], ['auto', '读写执行'], ['plan', '只读规划']], permission)}</select></label>
+      <label class="im-field im-field-wide"><span class="im-field-label">工作区</span><select class="clean-input" name="route_workspace_dir" data-im-input="route_workspace_dir">${imOptions(workspaces, workspace, workspaces.length ? '跟随网页当前工作区' : '暂无可用工作区')}</select></label>
       <label class="im-field"><span class="im-field-label">账号策略</span><select class="clean-input" name="route_account_mode" data-im-input="route_account_mode">${imOptions([['auto', '自动选号'], ['fixed', '固定账号']], accountMode)}</select></label>
       <label class="im-field"><span class="im-field-label">固定账号</span><select class="clean-input" name="route_account" data-im-input="route_account" data-im-account-select${accountMode === 'fixed' ? '' : ' disabled'}>${imOptions(accounts, route.account, '自动选择')}</select></label>
-    </div><p class="im-danger-tip" data-im-permission-tip${permission === 'auto' ? '' : ' hidden'}>高权限提示：auto 会读写文件并执行命令；请只允许可信会话，不确定时选 plan 或 delegate。</p></section>`;
+    </div><p class="im-danger-tip" data-im-permission-tip${customOpen && permission === 'auto' ? '' : ' hidden'}>高权限提示：「读写执行」会直接读写文件并运行命令；请仅用于可信聊天，不确定时建议选「只读规划」或「主审子做」。</p></div></section>`;
   }
   function renderImWechatLogin(instance) {
     if (imQrState && imQrState.instanceId === instance.id) return `<div class="im-login-card" data-im-qr-panel>${renderImQrImage()}</div>`;
@@ -267,17 +335,11 @@
   function renderImInstancePanel(instance) {
     return `<div class="im-channel-panel" role="tabpanel" data-im-panel="${imEscape(instance.id)}" aria-labelledby="${imTitleId(instance.id)}"><div class="im-panel-head"><div class="im-panel-brand"><span class="im-channel-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><div><h5 id="${imTitleId(instance.id)}">${imEscape(instance.name || imChannelNames[instance.type])}</h5><p>${imEscape(imChannelMeta[instance.type].subtitle)}</p></div></div><div class="im-panel-head-actions">${imSwitch(instance, 'enabled', '启用此实例')}</div></div><form class="im-form" data-im-form="${imEscape(instance.id)}"><div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">实例备注名</span><input class="clean-input" name="name" value="${imEscape(instance.name || '')}" placeholder="输入通道名称" autocomplete="off" data-im-input="name" /></label></div><div class="im-cap-row">${imSwitch(instance, 'chat_enabled', '允许双向对话')}</div>${renderImScope(instance)}${renderImCredentials(instance)}${renderImRoute(instance)}<div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="${imEscape(instance.id)}">保存此实例</button><button type="button" class="soft-btn is-sm" data-im-action="test">发送测试</button>${instance.type !== 'wechat' ? '<button type="button" class="soft-btn is-sm" data-im-action="verify">验证</button>' : ''}<button type="button" class="soft-btn is-sm is-danger" data-im-action="delete">删除实例</button></div></form>${renderImPairing(instance)}${imRuntimeNote(instance)}</div>`;
   }
-  function renderImDefaultsForm() {
-    const defaults = imConfig().defaults, engine = String(defaults.engine || 'auto');
-    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
-    const workspaces = (Array.isArray(store.workspaces) ? store.workspaces : []).filter(item => item && (item.path || item.dir)).map(item => [String(item.path || item.dir), String(item.name || item.path || item.dir)]);
-    return `<form class="im-form im-defaults-form" data-im-form="defaults"><div class="im-route-grid"><label class="im-field"><span class="im-field-label">全局默认引擎</span><select class="clean-input" name="engine" data-im-input="engine">${imOptions(imEngineOptions(), engine)}</select></label><label class="im-field"><span class="im-field-label">全局默认模型</span><select class="clean-input" name="model" data-im-input="model">${imOptions(imModelOptions(engine), defaults.model, '跟随引擎默认模型')}</select></label><label class="im-field"><span class="im-field-label">全局默认思考深度</span><select class="clean-input" name="effort" data-im-input="effort">${imOptions(['', 'low', 'medium', 'high', 'xhigh'].map(id => [id, id || '默认']), defaults.effort)}</select></label><label class="im-field"><span class="im-field-label">全局默认干活方式</span><select class="clean-input" name="permission_mode" data-im-input="permission_mode">${imOptions([['delegate', 'delegate · 主审子做'], ['auto', 'auto · 读写执行'], ['plan', 'plan · 只读规划']], defaults.permission_mode)}</select></label><label class="im-field im-field-wide"><span class="im-field-label">全局默认工作区</span><select class="clean-input" name="workspace_dir" data-im-input="workspace_dir">${imOptions(workspaces, defaults.workspace_dir, '跟随系统默认')}</select></label></div><div class="im-form-actions"><button type="submit" class="soft-btn is-sm" data-im-submit="defaults">保存全局默认</button></div></form>`;
-  }
   function renderImChannelsBlock() {
     const config = imConfig(), instances = config.instances;
     const enabledCount = instances.filter(item => item.enabled).length;
     const statusText = imActionNotice.text || (imChannelsLoading ? '正在读取通道配置…' : '');
-    return `<section class="setting-card im-channels-card" aria-labelledby="imChannelsHeading"><div class="im-card-head"><div class="im-card-title-wrap"><div class="im-card-title-row"><h4 id="imChannelsHeading">IM 聊天通道</h4><span class="push-status-pill${enabledCount ? ' is-ok' : ''}" data-im-enabled-count>${enabledCount ? `已启用 ${enabledCount} 个实例` : '未启用'}</span></div><p class="im-card-sub">每个实例独立登录、配对并选择模型与干活方式</p></div><div class="im-card-head-actions"><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="all">测试已启用</button><button type="button" class="soft-btn is-sm" data-im-action="refresh">刷新</button></div></div>${config.leader === false ? '<p class="im-leader-banner" role="alert">正在平滑更新服务，通道配置将在主服务就绪后生效。</p>' : ''}<p id="imActionStatus" class="push-action-status${imActionNotice.isError ? ' is-error' : ''}" role="status" aria-live="polite" data-im-status-text>${imEscape(statusText)}</p>${renderImInstanceBar()}${imActive() ? renderImInstancePanel(imActive()) : '<p class="im-channel-note">暂无实例，请先新增一个聊天通道。</p>'}<details class="setting-fold im-sub-fold"><summary>全局默认对话路由</summary><div class="im-sub-fold-body">${renderImDefaultsForm()}</div></details></section>`;
+    return `<section class="setting-card im-channels-card" aria-labelledby="imChannelsHeading"><div class="im-card-head"><div class="im-card-title-wrap"><div class="im-card-title-row"><h4 id="imChannelsHeading">IM 聊天通道</h4><span class="push-status-pill${enabledCount ? ' is-ok' : ''}" data-im-enabled-count>${enabledCount ? `已启用 ${enabledCount} 个实例` : '未启用'}</span></div><p class="im-card-sub">每个实例独立登录、配对，默认跟随网页当前模型与执行模式</p></div><div class="im-card-head-actions"><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="all">测试已启用</button><button type="button" class="soft-btn is-sm" data-im-action="refresh">刷新</button></div></div>${config.leader === false ? '<p class="im-leader-banner" role="alert">正在平滑更新服务，通道配置将在主服务就绪后生效。</p>' : ''}<p id="imActionStatus" class="push-action-status${imActionNotice.isError ? ' is-error' : ''}" role="status" aria-live="polite" data-im-status-text>${imEscape(statusText)}</p>${renderImInstanceBar()}${imActive() ? renderImInstancePanel(imActive()) : '<p class="im-channel-note">暂无实例，请先新增一个聊天通道。</p>'}</section>`;
   }
 
   function imCaptureTransientState() {
@@ -312,6 +374,7 @@
     for (const name of names) {
       for (const field of imDirtyFields) if (field.startsWith(`${name}:`)) imDirtyFields.delete(field);
       imDraftStore.delete(name);
+      imCustomRouteState.delete(name);
       for (const flag of imClearFlags.keys()) if (flag.startsWith(`${name}:`)) imClearFlags.delete(flag);
     }
   }
@@ -572,7 +635,9 @@
     return [...imClearFlags.keys()].some(flag => flag.startsWith(`${key}:`));
   }
   function getImDirtyItems() {
-    const keys = [...imInstances().map(item => String(item.id)), 'defaults'];
+    const keys = imInstances().map(item => String(item.id));
+    // 仅当页面确实存在旧的全局默认表单时才纳入扫描，避免已移除区块误报脏状态。
+    if (imQuery('form[data-im-form="defaults"]')) keys.push('defaults');
     return keys.filter(key => imIsFormDirty(key)).map(key => ({ kind: key, key, label: key === 'defaults' ? imFormLabels.defaults : `${imFindInstance(key)?.name || imChannelNames[imFindInstance(key)?.type]} · ${imFindInstance(key)?.type === 'wechat' ? '微信' : imChannelNames[imFindInstance(key)?.type]}`, form: key === 'defaults' ? imQuery('form[data-im-form="defaults"]') : imCurrentForm(key) }));
   }
   function imBuildPatch(key, values) {
@@ -636,7 +701,7 @@
   async function handleImChannelsSubmit(form) {
     if (!form || !form.matches?.('form[data-im-form]')) return false;
     const key = form.dataset.imForm, button = form.querySelector('[data-im-submit]') || form.querySelector('[type="submit"]');
-    const result = await runImChannelAction(button, '保存中…', async () => { await imSaveInstance(key, imCollectValues(key)); return { ok: true }; }, key === 'defaults' ? '全局默认已保存。' : '此实例配置已保存。');
+    const result = await runImChannelAction(button, '保存中…', async () => { await imSaveInstance(key, imCollectValues(key)); return { ok: true }; }, '此实例配置已保存。');
     if (!result) return false;
     if (typeof markSettingsSavedFlash === 'function') markSettingsSavedFlash('已保存');
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
@@ -650,7 +715,7 @@
     const models = imModelOptions(engine), route = instance?.route_defaults || {};
     if (model) {
       const current = custom && String(custom.value || '').trim() ? String(custom.value).trim() : String(model.value || route.model || '');
-      model.innerHTML = imOptions(models, current, '跟随引擎默认模型');
+      model.innerHTML = imOptions(models, current, '默认模型');
     }
     const account = form.elements.route_account;
     if (account) {
@@ -658,7 +723,33 @@
       account.disabled = form.elements.route_account_mode?.value !== 'fixed';
     }
     const permission = form.elements.route_permission_mode?.value, tip = form.querySelector('[data-im-permission-tip]');
-    if (tip) tip.hidden = permission !== 'auto';
+    if (tip) tip.hidden = !imCustomRouteOpen(instance) || permission !== 'auto';
+  }
+  // 切换实例是否单独指定路由；关闭时把表单路由字段恢复为跟随默认并标记待保存。
+  function handleImCustomRouteToggle(button) {
+    const form = button.closest?.('form[data-im-form]') || imCurrentForm(imActive()?.id);
+    const instance = imFindInstance(form?.dataset.imForm) || imActive();
+    if (!instance) return;
+    const id = String(instance.id);
+    const nextOpen = !imCustomRouteOpen(instance);
+    imCustomRouteState.set(id, nextOpen);
+    if (!nextOpen && form) {
+      const resetFields = {
+        route_engine: 'auto', route_model: '', route_model_custom: '', route_effort: '',
+        route_workspace_dir: '', route_permission_mode: 'auto', route_account_mode: 'auto', route_account: ''
+      };
+      for (const [name, value] of Object.entries(resetFields)) {
+        const field = form.elements[name];
+        if (field) field.value = value;
+      }
+      for (const [name, value] of Object.entries(resetFields)) {
+        if (name === 'route_model_custom') { imDirtyFields.delete(`${id}:${name}`); continue; }
+        if (value !== imSavedFieldValue(id, name)) imDirtyFields.add(`${id}:${name}`);
+        else imDirtyFields.delete(`${id}:${name}`);
+      }
+    }
+    refreshImChannelsBlock();
+    if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
   }
   async function handleImQrStart(button) {
     if (imBusyKey === 'qr-start') return;
@@ -778,6 +869,7 @@
     if (action === 'test') return handleImTest(button);
     if (action === 'verify') return handleImVerify(button);
     if (action === 'clear-secret') return handleImClearSecret(button);
+    if (action === 'toggle-custom-route') return handleImCustomRouteToggle(button);
     if (action === 'qr-start') return handleImQrStart(button);
     if (action === 'qr-cancel') { stopImQrPolling(); refreshImChannelsBlock(); setImActionNotice('已取消扫码。'); return; }
     if (action === 'logout') return handleImLogout(button);

@@ -604,6 +604,7 @@
     },
     usageCache: null,
     usageStale: false,
+    usageAnalyticsStale: true,
     usageTab: 'quotas',
     usageSelection: { kind: 'overview' },
     usageAcctDay: '',
@@ -904,6 +905,7 @@
       const restoredDays = Number(obj.analytics?.days || obj.usage?.days);
       if ([7, 30].includes(restoredDays)) state.usageDays = restoredDays;
       state.usageStale = true;
+      state.usageAnalyticsStale = true;
     }
   } catch (_) {}
   let prefsSaveTimer = null;
@@ -1919,6 +1921,8 @@
   }
 
   const wrappedCode = new Set();
+  // 代码块换行状态变化时递增，使 renderMarkdown 缓存不会复用旧换行类名。
+  let markdownRenderRevision = 0;
   const codeLanguages = new Set('js javascript ts typescript jsx tsx py python sh bash zsh shell json yaml yml toml ini sql css html xml go rust c cpp java'.split(' '));
   const keywords = new Set('const let var if elif else for while in of do done then fi case switch return break continue class def function func fn async await import from export default try except catch finally throw new this true false null none public private static void int string struct package use impl match mut select insert update delete where join as into create table and or not'.split(' '));
   function highlightCode(raw,lang) {
@@ -2349,20 +2353,39 @@
     return engine;
   }
   const markdownPolicy={ALLOWED_TAGS:'p div span br hr h1 h2 h3 h4 h5 h6 strong em del kbd blockquote ul ol li input button small pre code a img table thead tbody tr th td'.split(' '),ALLOWED_ATTR:'class id href src alt loading decoding target rel title start type disabled checked style'.split(' '),ADD_URI_SAFE_ATTR:['type'],ALLOW_DATA_ATTR:true,ALLOW_ARIA_ATTR:true,ALLOWED_URI_REGEXP:/^(?:https?:\/\/|conversation:\/\/[\w.:-]+$|\/(?:api|static)\/)/i};
+  const markdownRenderCache = new Map();
+  const MARKDOWN_RENDER_CACHE_LIMIT = 400;
   function renderMarkdown(md,msgId='m0',options={}){
     const factory=window.markdownit||globalThis.markdownit;
     const purifier=window.DOMPurify||globalThis.DOMPurify;
-    if(!factory||!purifier?.sanitize){usedFallback=true;return fallbackMarkdown(md,msgId,options);}
+    const engineReady=Boolean(factory&&purifier?.sanitize);
+    if(!engineReady){usedFallback=true;return fallbackMarkdown(md,msgId,options);}
     markdownEngine ||= buildMarkdown(factory);options.codeIndex ||= 0;options.imgIndex ||= 0;
-    const seenImages=options.seenImages instanceof Map?options.seenImages:new Map();
+    const sharedSeen=options.seenImages instanceof Map;
+    const seenImages=sharedSeen?options.seenImages:new Map();
+    const text=String(md||'');
+    const threadId=currentImageThreadId(options),workspace=currentImageWorkspace(options);
+    const activeScope=typeof state!=='undefined'?(state.activePcSessionId||state.activeThreadId||''):'';
+    const cacheable=!sharedSeen;
+    const cacheKey=cacheable?JSON.stringify([engineReady?1:0,msgId,text,options.codeIndex,options.imgIndex,threadId,workspace,activeScope,markdownRenderRevision]):'';
+    if(cacheable&&markdownRenderCache.has(cacheKey)){
+      const hit=markdownRenderCache.get(cacheKey);
+      markdownRenderCache.delete(cacheKey);
+      markdownRenderCache.set(cacheKey,hit);
+      options.codeIndex=hit.codeIndex;
+      options.imgIndex=hit.imgIndex;
+      return hit.html;
+    }
     const values=new Map();let prefix;
     const protect=(name,value)=>{
       prefix ||= 'tailaimd'+Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('')+'x';
       const key=prefix+values.size;values.set(`data-${name}="${key}"`,`data-${name}="${escapeHtml(value)}"`);return key;
     };
-    const html=markdownEngine.render(String(md||''),{msgId,options,protect,threadId:currentImageThreadId(options),workspace:currentImageWorkspace(options),seenImages});
+    const html=markdownEngine.render(text,{msgId,options,protect,threadId,workspace,seenImages});
     const clean=purifier.sanitize(html,markdownPolicy);
-    return values.size?clean.replace(new RegExp(`data-(?:mermaid-src|tex)="${prefix}\\d+"`,'g'),attr=>values.get(attr)??attr):clean;
+    const result=values.size?clean.replace(new RegExp(`data-(?:mermaid-src|tex)="${prefix}\\d+"`,'g'),attr=>values.get(attr)??attr):clean;
+    if(cacheable)setBoundedMap(markdownRenderCache,cacheKey,{html:result,codeIndex:options.codeIndex,imgIndex:options.imgIndex},MARKDOWN_RENDER_CACHE_LIMIT);
+    return result;
   }
   function fallbackMarkdown(md, msgId = 'm0', options={}) {
     const text=String(md || '').replace(/\r\n/g,'\n'), blocks=[];
@@ -6529,9 +6552,15 @@
         renderThreads(new Set([msg.thread_id]));
         if(state.activeThread?.id===msg.thread_id)syncComposerActions();
       }
-      if(visiblePage())for(const clock of document.querySelectorAll('[data-run-clock]'))if(clock.dataset.runClock===msg.thread_id)updateClock(clock);
-      if(visiblePage()&&typeof document.querySelectorAll==='function'){
-        for(const tokenRow of document.querySelectorAll('[data-run-token-row]'))if(tokenRow.dataset?.runTokenRow===msg.thread_id)syncLiveTokenRow(tokenRow,msg.thread_id);
+      if(visiblePage()){
+        const sidebar=$('threadList');
+        const rawId=String(msg.thread_id);
+        const escapedId=typeof CSS!=='undefined'&&typeof CSS.escape==='function'?CSS.escape(rawId):rawId.replace(/["\\]/g,'\\$&');
+        const row=sidebar?.querySelector?.(`[data-tid="${escapedId}"], [data-pcsid="${escapedId}"]`);
+        const clock=row?.querySelector?.('[data-run-clock]');
+        if(clock)updateClock(clock);
+        const tokenRow=row?.querySelector?.('[data-run-token-row]');
+        if(tokenRow)syncLiveTokenRow(tokenRow,rawId);
       }
       return;
     }
@@ -7353,17 +7382,17 @@
         </div>
         <div>
           <label class="field-label" for="dotsTitleInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">任务名称</label>
-          <input id="dotsTitleInp" class="clean-input" style="font-size:16px;" maxlength="80" required placeholder="输入任务名称" value="${escapeHtml(d.title || '')}" autocomplete="off">
+          <input id="dotsTitleInp" class="clean-input" maxlength="80" required placeholder="输入任务名称" value="${escapeHtml(d.title || '')}" autocomplete="off">
         </div>
         <div>
           <label class="field-label" for="dotsGoalInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">持续目标与检查指令</label>
-          <textarea id="dotsGoalInp" class="clean-input" rows="3" style="font-size:16px;height:auto;padding:10px 12px;line-height:1.55;" required placeholder="说明要持续盯住什么、什么情况静默通过、什么情况提醒或提请人工确认…">${escapeHtml(d.goal_prompt || '')}</textarea>
+          <textarea id="dotsGoalInp" class="clean-input" rows="3" style="height:auto;padding:10px 12px;line-height:1.55;" required placeholder="说明要持续盯住什么、什么情况静默通过、什么情况提醒或提请人工确认…">${escapeHtml(d.goal_prompt || '')}</textarea>
         </div>
         <div>
           <span class="field-label" style="display:block;margin-bottom:5px;font-size:12.2px;color:var(--ink-2);">调度频率</span>
           <div class="effort-pills" style="margin-bottom:7px;">${schedKindPills}</div>
           <div style="display:flex;flex-direction:column;gap:6px;">
-            <input id="dotsSchedExprInp" class="clean-input mono" style="font-size:16px;" required placeholder="${escapeHtml(schedMeta.placeholder)}" value="${escapeHtml(d.schedule_expr || '')}" autocomplete="off">
+            <input id="dotsSchedExprInp" class="clean-input mono" required placeholder="${escapeHtml(schedMeta.placeholder)}" value="${escapeHtml(d.schedule_expr || '')}" autocomplete="off">
             <div class="effort-pills"><span style="font-size:11.5px;color:var(--ink-3);align-self:center;margin-right:2px;">快捷值：</span>${quickPills}</div>
           </div>
         </div>
@@ -7393,7 +7422,7 @@
         </div>
         <div>
           <label class="field-label" for="dotsQuotaGuardInp" style="display:block;margin-bottom:4px;font-size:12.2px;color:var(--ink-2);">额度保护阈值（%）</label>
-          <input id="dotsQuotaGuardInp" name="quota_guard_pct" type="number" inputmode="numeric" min="1" max="100" step="1" class="clean-input mono" style="font-size:16px;" placeholder="默认 90，留空关闭" value="${escapeHtml(d.quota_guard_pct === '' || d.quota_guard_pct == null ? '' : d.quota_guard_pct)}" autocomplete="off">
+          <input id="dotsQuotaGuardInp" name="quota_guard_pct" type="number" inputmode="numeric" min="1" max="100" step="1" class="clean-input mono" placeholder="默认 90，留空关闭" value="${escapeHtml(d.quota_guard_pct === '' || d.quota_guard_pct == null ? '' : d.quota_guard_pct)}" autocomplete="off">
           <small style="display:block;margin-top:4px;color:var(--ink-3);font-size:11.5px;line-height:1.45;">账号额度使用率达到该百分比时暂缓跳过本轮；默认 90%，留空或填 0 关闭额度保护。</small>
         </div>
         <div class="quota-actions" style="display:flex;justify-content:flex-end;gap:8px;margin-top:2px;">
@@ -8086,39 +8115,46 @@
     let ticker=null;
     function tick(){
       const hasCompact = Boolean(state.compactingThreads?.size);
-      if(!visiblePage()||!(hasCompact||state.threads.some(item=>item.running)||state.pcSessions.some(item=>item.running)||state.messages.some(item=>item.status==='streaming')))return;
+      const hasRunning = (state.threads||[]).some(item=>item.running) || (state.pcSessions||[]).some(item=>item.running);
+      const hasStreaming = (state.messages||[]).some(item=>item.status==='streaming');
+      const stream = $('chatStream');
+      const hasThinkingTimer = hasStreaming || Boolean(stream?.lastElementChild?.matches?.('.turn-assistant.is-streaming'));
+      if(!visiblePage()||!(hasCompact||hasRunning||hasStreaming||hasThinkingTimer))return;
       if (typeof tickOverviewClock === 'function') tickOverviewClock();
       const nowMs=Date.now();
-      syncThinkingClocks($('chatStream'),nowMs);
-      for(const clock of document.querySelectorAll('[data-run-clock]'))updateClock(clock);
-      for(const timer of document.querySelectorAll('[data-msg-live-elapsed]')){
-        const article=timer.closest('[data-msg-idx]'),msg=state.messages[Number(article.dataset.msgIdx)];
-        const elapsedMs=msg?.created_at?Math.max(0,nowMs-msg.created_at*1000):Math.max(0,performance.now()-(cards.get(msg?.id)?.since??performance.now()));
-        const elapsed=fmtDuration(elapsedMs);
-        timer.textContent=elapsed;
-        const wait=article.querySelector('.pulse-wait time');
-        if(wait&&!wait.classList?.contains?.('pulse-wait-sec'))wait.textContent=elapsed;
-        updateThinkingWaitingClocks(article, elapsedMs);
-        const bar=article.querySelector('[data-live-status-bar="1"]');
-        if(bar){
-          const elEl=bar.querySelector('[data-live-bar-elapsed="1"]');
-          if(elEl){const nextElapsed=`已用 ${fmtZhDuration(elapsedMs,{integerUnderMin:true})}`;if(elEl.textContent!==nextElapsed)elEl.textContent=nextElapsed;}
-          const idleEl=bar.querySelector('[data-live-bar-idle="1"]');
-          if(idleEl && bar.dataset.liveShowIdle==='1'){
-            const progressAt=Math.max(Number(bar.dataset.liveProgress)||0, positive(msg?._lastProgressAt));
-            const threshold=Math.max(1,Number(bar.dataset.liveIdleThreshold)||10);
-            const idleSec=progressAt>0?Math.max(0,Math.floor((nowMs-progressAt)/1000)):0;
-            if(idleSec>=threshold){
-              const nextIdle=`距上次进展 ${fmtZhDuration(idleSec*1000,{integerUnderMin:true})}`;
-              if(idleEl.textContent!==nextIdle)idleEl.textContent=nextIdle;
-              if(idleEl.hidden)idleEl.hidden=false;
-            }else if(!idleEl.hidden){idleEl.hidden=true;idleEl.textContent='';}
+      if(stream){
+        syncThinkingClocks(stream,nowMs);
+        for(const timer of stream.querySelectorAll('[data-msg-live-elapsed]')){
+          const article=timer.closest('[data-msg-idx]'),msg=state.messages[Number(article.dataset.msgIdx)];
+          const elapsedMs=msg?.created_at?Math.max(0,nowMs-msg.created_at*1000):Math.max(0,performance.now()-(cards.get(msg?.id)?.since??performance.now()));
+          const elapsed=fmtDuration(elapsedMs);
+          timer.textContent=elapsed;
+          const wait=article.querySelector('.pulse-wait time');
+          if(wait&&!wait.classList?.contains?.('pulse-wait-sec'))wait.textContent=elapsed;
+          updateThinkingWaitingClocks(article, elapsedMs);
+          const bar=article.querySelector('[data-live-status-bar="1"]');
+          if(bar){
+            const elEl=bar.querySelector('[data-live-bar-elapsed="1"]');
+            if(elEl){const nextElapsed=`已用 ${fmtZhDuration(elapsedMs,{integerUnderMin:true})}`;if(elEl.textContent!==nextElapsed)elEl.textContent=nextElapsed;}
+            const idleEl=bar.querySelector('[data-live-bar-idle="1"]');
+            if(idleEl && bar.dataset.liveShowIdle==='1'){
+              const progressAt=Math.max(Number(bar.dataset.liveProgress)||0, positive(msg?._lastProgressAt));
+              const threshold=Math.max(1,Number(bar.dataset.liveIdleThreshold)||10);
+              const idleSec=progressAt>0?Math.max(0,Math.floor((nowMs-progressAt)/1000)):0;
+              if(idleSec>=threshold){
+                const nextIdle=`距上次进展 ${fmtZhDuration(idleSec*1000,{integerUnderMin:true})}`;
+                if(idleEl.textContent!==nextIdle)idleEl.textContent=nextIdle;
+                if(idleEl.hidden)idleEl.hidden=false;
+              }else if(!idleEl.hidden){idleEl.hidden=true;idleEl.textContent='';}
+            }
           }
         }
       }
+      const sidebar = $('threadList');
+      if(sidebar)for(const clock of sidebar.querySelectorAll('[data-run-clock]'))updateClock(clock);
       if (hasCompact) {
         const meta = state.compactingThreads.get(state.activeThreadId);
-        if (meta) for (const el of document.querySelectorAll('[data-compact-clock]')) el.textContent = compactElapsed(meta);
+        if (meta && stream) for (const el of stream.querySelectorAll('[data-compact-clock]')) el.textContent = compactElapsed(meta);
       }
     }
     function syncTicker(){
@@ -13037,7 +13073,7 @@
     const liveStatusHtml = renderLiveStatusSlot(msg, sm, parsed, body, index, thinkingFlow, engine, waitLabel, elapsed, rawLockQ, view);
     const renderedProse = proseHtml ?? renderMarkdown(body,msg.id);
     const emptyBody = !String(body || '').trim() && (proseHtml === undefined || String(proseHtml || '') === '');
-    const html=`<article class="turn-assistant" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">${ICONS.retry}<span>接着继续</span></button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
+    const html=`<article class="turn-assistant${msg.status==='streaming'?' is-streaming':''}" data-msg-id="${key}" data-msg-idx="${index}" data-msg-source="${engine}"><div>${msg.handoff_from?`<div class="handoff-divider"><span>⇄ 已接力 ${escapeHtml(msg.handoff_from)} 上下文</span></div>`:''}${switchBanner}${effortAdjustBanner}${lockQueueBanner}</div><div class="asst-head"><span class="asst-engine"><span class="asst-avatar">${iconForEngine(msg.engine)}</span>${engine}</span><small class="asst-telemetry mono">${info.join(' · ')}</small></div>${thinkingFlow}${folded?'':trace}<div class="md-prose${emptyBody?' is-empty':''}" data-prose-idx="${index}"${emptyBody?' hidden':''}>${renderedProse}</div><div class="turn-live-slot" data-live-status-slot="1">${liveStatusHtml}</div><div>${(msg.error_text || msg.status === 'error' || msg.status === 'failed') ? renderErrorCard(msg, cloud, action, index, view) : ''}${msg.status==='cancelled'?'<div class="msg-interrupted">中断</div>':''}${msg.status==='interrupted'?`<div class="msg-interrupted">历史记录 · 此轮未完成 ${cloud&&view.capabilities.resume&&index===view.messages.length-1?'<button type="button" class="turn-act-btn is-resume-btn" data-resume-interrupted="">${ICONS.retry}<span>接着继续</span></button>':''}</div>`:''}</div>${footer}<div class="turn-actions">${approve?`<button class="turn-act-btn is-approve-plan" data-approve-plan="${index}">✓ 批准方案并执行</button>`:''}${fork}${completed&&view.capabilities.learn?`<button class="turn-act-btn" data-learn="${index}">沉淀经验</button>`:''}${body&&msg.status!=='streaming'?action('copy-msg','复制全文')+action('quote-msg','引用'):''}${cloud&&msg.status!=='streaming'?action('regen','重新生成'):''}${doneAt?`<time class="msg-done-hover mono" title="完成于 ${fmtFullTime(doneAt)}">${fmtDoneClock(doneAt)}</time>`:''}</div></article>`;
     // 完成且思考块处于展开态时自动翻译；请求内部按译文缓存与中文占比去重。
     if (shouldAutoTranslateOpen(msg, scope, view, context)) maybeAutoTranslateThink(msg,view);
     return html;
@@ -13665,7 +13701,8 @@
     }
     // 必须按全部子节点计数，合法 span.mc-tok 不能被元素计数漏删。
     while (node.childNodes.length > nodeIdx) { if (selectionProtects(node.lastChild)) break; node.lastChild.remove(); }
-    if(traceFollow)node.scrollTop=node.scrollHeight;
+    // 贴底写入超大值由浏览器自动钳制到最大滚动位置，避免写后回读 scrollHeight 触发强制同步布局。
+    if(traceFollow)node.scrollTop=1e9;
   }
   // 记录待回答卡片节点与焦点，重绘前后复用原节点，避免草稿丢失或输入焦点跳走。
   function captureInlinePendingCardState(root) {
@@ -14459,6 +14496,11 @@
       parts=streamParts(body,msg.id,fast?prev.parts:null);
       if(fast){
         const bodyGrew = body.length > prev.body.length;
+        const stepsAppeared = hasSteps && !prev.hasSteps;
+        // 先判定是否需要贴底，再批量写入 DOM，避免写后读取滚动几何触发强制同步布局。
+        const fastSc = view === mainMessageView ? (view.scroller || $('chatScroll')) : null;
+        const needStickBottom = Boolean(fastSc && follow && !scrollPositioning &&
+          (bodyGrew || planSig !== prev.planSig || thinkSig !== prev.thinkSig || stepsAppeared || toolSig !== prev.toolSig || liveBarSig !== prev.liveBarSig));
         if (bodyGrew) {
           const prose=prev.node.querySelector('[data-prose-idx]'), fresh=document.createElement('template');
           if (prose?.classList?.remove) prose.classList.remove('is-empty');
@@ -14480,13 +14522,13 @@
           while(prose.childNodes.length>offset){if(selectionProtects(prose.lastChild))break;prose.lastChild.remove();}
           Object.assign(prev,{body,parts,stableNodes:prev.stableNodes+promoted});
         }
-        const stepsAppeared = hasSteps && !prev.hasSteps;
+        const planStepsAppeared = stepsAppeared;
         if (planSig !== prev.planSig) {
           updateStreamingStepsSlot(prev.node, msg, plan, `${view.traceScope}_${msg.id}`, view);
           prev.planSig = planSig;
         }
         prev.hasSteps = hasSteps;
-        if (thinkSig !== prev.thinkSig || stepsAppeared) {
+        if (thinkSig !== prev.thinkSig || planStepsAppeared) {
           updateStreamingThinkingSlot(prev.node, msg, parsed, index, view, thinkingContext);
           markStreamingMotion(prev.node);
           prev.thinkSig = thinkSig;
@@ -14517,10 +14559,7 @@
         updateStreamingSubagentStats(prev.node, msg);
         updateStreamingHeadTelemetry(prev.node, msg, view);
         // 正文增量与工具插入同帧落底，不能等下一帧再发现高度变化；已贴底时不再冗余提交。
-        if (view === mainMessageView && follow && !scrollPositioning) {
-          const sc = view.scroller || $('chatScroll');
-          if (sc && effectiveChatBottomGap(sc) > 1) commitScrollBottomNow();
-        }
+        if (needStickBottom) commitScrollBottomNow();
         return;
       }
     }
@@ -16302,6 +16341,15 @@ function thinkingFoldIsFollowing(isFollowing) {
   const USAGE_CACHE_SCHEMA_VERSION = 2;
   function isFailedUsageStatus(status) {
     return ['error', 'failed'].includes(String(status ?? '').trim().toLowerCase());
+  }
+  function hasEffectiveUsage(item) {
+    const num = value => Number(value) || 0;
+    return num(item?.input_tokens) > 0 || num(item?.cached_tokens) > 0
+      || num(item?.output_tokens) > 0 || num(item?.reasoning_tokens) > 0
+      || num(item?.cost_usd) > 0;
+  }
+  function isExcludedFailedUsage(item) {
+    return isFailedUsageStatus(item?.status) && !hasEffectiveUsage(item);
   }
   function isCurrentUsageCacheSnapshot(cache) {
     return cache?.cache_schema_version === USAGE_CACHE_SCHEMA_VERSION;
@@ -18943,7 +18991,7 @@ function thinkingFoldIsFollowing(isFollowing) {
   }
   function deriveUsageBreakdown(daily, field, key) {
     const rows = new Map();
-    const numericFields = ['tokens', 'total_tokens', 'input_tokens', 'cached_tokens', 'output_tokens', 'cost_usd', 'turns', 'turn_count', 'duration_ms'];
+    const numericFields = ['tokens', 'total_tokens', 'input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd', 'turns', 'turn_count', 'duration_ms'];
     for (const day of daily) {
       for (const item of Array.isArray(day?.[field]) ? day[field] : []) {
         if (!item || typeof item !== 'object') continue;
@@ -18959,6 +19007,7 @@ function thinkingFoldIsFollowing(isFollowing) {
         for (const name of numericFields) {
           if (Number.isFinite(Number(item[name]))) row[name] = positive(row[name]) + positive(item[name]);
         }
+        if (item.cost_known === true) row.cost_known = true;
         row._weighted_ms = (row._weighted_ms || 0) + positive(item.avg_ms) * positive(item.turns ?? item.turn_count);
       }
     }
@@ -18984,9 +19033,11 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (!wider) return {hit: null, exact: false};
     const daily = wider.daily.slice(-targetDays);
     const sum = field => daily.reduce((total, day) => total + positive(day?.[field]), 0);
+    const todayKey = getTodayDateKeyCn();
+    const lastDay = daily.at(-1);
     const totals = {
       turns: sum('turns'),
-      today_tokens: daily.at(-1)?.tokens || 0,
+      today_tokens: normalizeUsageDayKey(lastDay?.date, todayKey) === todayKey ? positive(lastDay?.tokens) : 0,
       total_tokens: sum('tokens'),
       input_tokens: sum('input_tokens'),
       cached_tokens: sum('cached_tokens'),
@@ -21165,9 +21216,10 @@ function thinkingFoldIsFollowing(isFollowing) {
   }
   function applyUsageSummary(data, revision, acctRev) {
     if (!data || typeof data !== 'object') return;
+    const quotasOnly = data.quotas_only === true;
     const hasFreshAnalytics = Boolean(data.analytics || data.usage);
     const previousCache = state.usageCache;
-    if (data.quotas_only === true && previousCache) {
+    if (quotasOnly && previousCache) {
       const previousAnalytics = previousCache.analytics || previousCache.usage || null;
       if (previousAnalytics) {
         data.analytics = previousAnalytics;
@@ -21206,6 +21258,8 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (hasFreshAnalytics) {
       state.usageAnalyticsStale = false;
       ++usageAnalyticsSeq;
+    } else if (quotasOnly) {
+      state.usageAnalyticsStale = true;
     }
     persistUsageSnapshot();
   }
@@ -21356,12 +21410,62 @@ function thinkingFoldIsFollowing(isFollowing) {
       update();
     }, 2000);
   }
+  function usageTimezoneConfig() {
+    const raw = state?.timezone;
+    const candidate = typeof raw?.name === 'string' ? raw.name.trim() : '';
+    if (candidate) {
+      try {
+        const fmt = new Intl.DateTimeFormat('en-US', { timeZone: candidate, year: 'numeric', month: '2-digit', day: '2-digit' });
+        if (fmt) return { name: candidate, valid: true };
+      } catch (_) {}
+    }
+    return { name: 'Asia/Shanghai', valid: false };
+  }
+  function usageDatePartsInTimezone(nowMs, timeZone) {
+    const date = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now());
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone, year: 'numeric', month: '2-digit', day: '2-digit'
+      }).formatToParts(date);
+      const map = {};
+      for (const part of parts) if (part && part.type !== 'literal') map[part.type] = part.value;
+      if (/^\d{4}$/.test(map.year || '') && /^\d{2}$/.test(map.month || '') && /^\d{2}$/.test(map.day || '')) {
+        return { year: map.year, month: map.month, day: map.day };
+      }
+    } catch (_) {}
+    const shifted = new Date(date.getTime() + 8 * 3600 * 1000);
+    return {
+      year: String(shifted.getUTCFullYear()),
+      month: String(shifted.getUTCMonth() + 1).padStart(2, '0'),
+      day: String(shifted.getUTCDate()).padStart(2, '0'),
+    };
+  }
+  function usageTimezoneOffsetMinutes(nowMs = Date.now()) {
+    const { name } = usageTimezoneConfig();
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone: name, timeZoneName: 'longOffset' })
+        .formatToParts(new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()));
+      const label = parts.find(part => part && part.type === 'timeZoneName')?.value || '';
+      const m = label.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
+      if (m) {
+        const mins = Number(m[2]) * 60 + Number(m[3] || 0);
+        return m[1] === '-' ? -mins : mins;
+      }
+    } catch (_) {}
+    return 480;
+  }
+  function usageTimezoneOffsetLabel(nowMs = Date.now()) {
+    const minutes = usageTimezoneOffsetMinutes(nowMs);
+    const sign = minutes < 0 ? '-' : '+';
+    const abs = Math.abs(minutes);
+    const hours = Math.floor(abs / 60);
+    const rest = abs % 60;
+    return `UTC${sign}${hours}${rest ? `:${String(rest).padStart(2, '0')}` : ''}`;
+  }
   function getTodayDateKeyCn(nowMs = Date.now()) {
-    const shifted = new Date(Number(nowMs) + 8 * 3600 * 1000);
-    const y = shifted.getUTCFullYear();
-    const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-    const d = String(shifted.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    const { name } = usageTimezoneConfig();
+    const parts = usageDatePartsInTimezone(nowMs, name);
+    return `${parts.year}-${parts.month}-${parts.day}`;
   }
   function shiftUsageDateKeyCn(dateKey, deltaDays) {
     const m = String(dateKey || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -21424,6 +21528,28 @@ function thinkingFoldIsFollowing(isFollowing) {
       .map(item => ({...item, cost_usd: Number(item.cost_usd.toFixed(6))}))
       .sort((a, b) => (b.total_tokens - a.total_tokens) || a.model.localeCompare(b.model));
   }
+  function usageEngineKnownAccountCount(engine) {
+    const target = String(engine || '').trim();
+    if (!target) return 0;
+    const match = value => {
+      const e = String(value || '').trim();
+      return e === target || (uiWorkbuddyFamily(e) && uiWorkbuddyFamily(target));
+    };
+    let max = 0;
+    const cards = Array.isArray(state.usageCache?.quotas) ? state.usageCache.quotas : [];
+    for (const card of cards) {
+      if (!card || !match(card.engine)) continue;
+      if (Number.isFinite(Number(card.account_count))) max = Math.max(max, Number(card.account_count));
+      if (Array.isArray(card.accounts_quotas)) max = Math.max(max, card.accounts_quotas.length);
+    }
+    for (const [eng, bucket] of Object.entries(state.accountQuotas || {})) {
+      if (!match(eng)) continue;
+      if (Array.isArray(bucket?.accounts)) max = Math.max(max, bucket.accounts.length);
+    }
+    const group = typeof engineGroup === 'function' ? engineGroup(target) : null;
+    if (Array.isArray(group?.items)) max = Math.max(max, group.items.length);
+    return max;
+  }
   function findUsageAccountRowInDay(day, engine, accountId) {
     const rows = Array.isArray(day?.by_account) ? day.by_account.filter(Boolean) : [];
     if (!rows.length) return null;
@@ -21434,19 +21560,31 @@ function thinkingFoldIsFollowing(isFollowing) {
       pool = rows.filter(row => uiWorkbuddyFamily(String(row.engine || '').trim()));
     }
     if (!pool.length) return null;
+    const rowId = row => String(row?.account_id ?? '').trim();
+    const isUntracked = id => id === '' || id === 'default' || id === '__untracked__';
     if (targetId) {
-      const exact = pool.find(row => String(row.account_id ?? '').trim() === targetId);
+      const exact = pool.find(row => rowId(row) === targetId);
       if (exact) return exact;
-      if (targetId === 'default') {
-        const blank = pool.find(row => !String(row.account_id ?? '').trim());
-        if (blank) return blank;
-      }
+    }
+    const knownAccountCount = usageEngineKnownAccountCount(targetEngine);
+    const concreteIds = [...new Set(pool.map(rowId).filter(id => id && !isUntracked(id)))];
+    const multiAccount = knownAccountCount > 1 || concreteIds.length > 1;
+    if (targetId === 'default' && !multiAccount && !concreteIds.length) {
+      const untracked = pool.find(row => rowId(row) === '' || rowId(row) === '__untracked__');
+      if (untracked) return untracked;
+    }
+    if (targetId) {
       const byName = pool.find(row => String(row.account_name ?? '').trim() === targetId);
       if (byName) return byName;
     }
-    if (pool.length === 1) return pool[0];
-    if (!targetId) return pool.find(row => String(row.account_id ?? '').trim() === 'default') || pool[0];
-    return null;
+    if (multiAccount) return null;
+    if (targetId) {
+      if (pool.length === 1 && isUntracked(rowId(pool[0]))) return pool[0];
+      return null;
+    }
+    const untracked = pool.find(row => isUntracked(rowId(row)));
+    if (untracked) return untracked;
+    return pool.length === 1 ? pool[0] : null;
   }
   function usageSeriesRowToUsage(day, row, dateKey) {
     const models = normalizeUsageModels(row?.models || []);
@@ -21489,6 +21627,51 @@ function thinkingFoldIsFollowing(isFollowing) {
     const day = (Array.isArray(an?.daily) ? an.daily : []).find(item => normalizeUsageDayKey(item?.date, todayKey) === key) || null;
     const row = day ? findUsageAccountRowInDay(day, engine, accountId) : null;
     return usageSeriesRowToUsage(day, row, key);
+  }
+  function findUsageTodayDay(data, todayKey = getTodayDateKeyCn()) {
+    const an = currentUsageAnalytics(data);
+    const daily = Array.isArray(an?.daily) ? an.daily : [];
+    return daily.find(day => normalizeUsageDayKey(day?.date, todayKey) === todayKey) || null;
+  }
+  function resolveUsageTodayTokens(data, todayKey = getTodayDateKeyCn()) {
+    const an = currentUsageAnalytics(data);
+    const totals = an?.totals || {};
+    const todayDay = findUsageTodayDay(data, todayKey);
+    const candidates = [positive(totals.today_tokens), positive(todayDay?.tokens)];
+    if (todayDay && Array.isArray(todayDay.by_account)) {
+      candidates.push(todayDay.by_account.reduce((sum, row) => sum + positive(row?.total_tokens ?? row?.tokens), 0));
+    }
+    return Math.max(0, ...candidates);
+  }
+  function resolveUsageEngineTodayTokens(data, engine, accounts = [], todayKey = getTodayDateKeyCn()) {
+    const an = currentUsageAnalytics(data);
+    const targetEngine = String(engine || '').trim();
+    const matchEngine = value => {
+      const e = String(value || '').trim();
+      return e === targetEngine || (uiWorkbuddyFamily(e) && uiWorkbuddyFamily(targetEngine));
+    };
+    const candidates = [];
+    const byEngine = (Array.isArray(an?.by_engine) ? an.by_engine : []).find(row => row && matchEngine(row.engine));
+    if (byEngine && byEngine.today_tokens != null && Number.isFinite(Number(byEngine.today_tokens))) {
+      candidates.push(positive(byEngine.today_tokens));
+    }
+    const todayDay = findUsageTodayDay(data, todayKey);
+    if (todayDay) {
+      const dayEngineRow = (Array.isArray(todayDay.by_engine) ? todayDay.by_engine : []).find(row => row && matchEngine(row.engine));
+      if (dayEngineRow) {
+        const raw = dayEngineRow.tokens ?? dayEngineRow.total_tokens;
+        if (raw != null && Number.isFinite(Number(raw))) candidates.push(positive(raw));
+      }
+    }
+    let accountSum = 0;
+    let hasAccount = false;
+    for (const acct of Array.isArray(accounts) ? accounts : []) {
+      if (acct?.logged_in !== true) continue;
+      hasAccount = true;
+      accountSum += getAccountDayUsage(data, engine, workbenchAccountId(acct), todayKey).total_tokens;
+    }
+    if (hasAccount) candidates.push(accountSum);
+    return candidates.length ? Math.max(0, ...candidates) : 0;
   }
   function getAccountRangeUsage(data, engine, accountId, days = state.usageDays) {
     const targetDays = Number(days) === 30 ? 30 : 7;
@@ -22086,9 +22269,9 @@ function thinkingFoldIsFollowing(isFollowing) {
     const totals = an?.totals || {};
     const daily = Array.isArray(an?.daily) ? an.daily : [];
     const todayKey = getTodayDateKeyCn();
-    const todayDay = daily.find(day => normalizeUsageDayKey(day?.date, todayKey) === todayKey) || {};
+    const todayDay = findUsageTodayDay(data, todayKey) || {};
     const days = Number(state.usageDays) === 30 ? 30 : 7;
-    const todayTokens = positive(totals.today_tokens) || positive(todayDay.tokens);
+    const todayTokens = resolveUsageTodayTokens(data, todayKey);
     const todayTurns = positive(todayDay.turns);
     const todayCost = positive(todayDay.cost_usd);
     const loggedInCount = model?.loggedInAccounts?.length || 0;
@@ -22122,10 +22305,10 @@ function thinkingFoldIsFollowing(isFollowing) {
     }
     const dateStr = (() => {
       try {
-        const d = new Date(Date.now() + 8 * 3600 * 1000);
-        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-        const dd = String(d.getUTCDate()).padStart(2, '0');
-        return `UTC+8 ${mm}-${dd}`;
+        const nowMs = Date.now();
+        const { name } = usageTimezoneConfig();
+        const parts = usageDatePartsInTimezone(nowMs, name);
+        return `${usageTimezoneOffsetLabel(nowMs)} ${parts.month}-${parts.day}`;
       } catch (_) { return ''; }
     })();
     let pillHtml = '';
@@ -22179,11 +22362,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       const loggedAccounts = sortWorkbenchAccounts(entry.accounts.filter(acct => acct.logged_in === true), engine);
       if (!loggedAccounts.length) continue;
       const visibleAccounts = loggedAccounts;
-      const byEngine = (Array.isArray(an?.by_engine) ? an.by_engine : []).find(row => row && String(row.engine) === engine);
-      let engineToday = byEngine && byEngine.today_tokens != null ? positive(byEngine.today_tokens) : null;
-      if (engineToday === null) {
-        engineToday = entry.accounts.reduce((sum, acct) => sum + (acct.logged_in === true ? getAccountDayUsage(data, engine, workbenchAccountId(acct), todayKey).total_tokens : 0), 0);
-      }
+      const engineToday = resolveUsageEngineTodayTokens(data, engine, entry.accounts, todayKey);
       const subagent = typeof resolveUsageSubagentAccount === 'function' ? resolveUsageSubagentAccount(engine, entry.accounts) : null;
       const subagentId = subagent ? String(subagent.account_id || '') : '';
       const boundProviderIds = [...new Set(visibleAccounts.map(acct => resolveAccountProvider(acct, model?.providers)?.pid).filter(pid => pid && providerSupportsRemoteQuota((model?.providers || []).find(p => String(p.id) === pid))))];
@@ -22961,9 +23140,9 @@ function thinkingFoldIsFollowing(isFollowing) {
     const totals = an?.totals || {};
     const daily = Array.isArray(an?.daily) ? an.daily : [];
     const todayKey = getTodayDateKeyCn();
-    const todayDay = daily.find(day => normalizeUsageDayKey(day?.date, todayKey) === todayKey) || {};
+    const todayDay = findUsageTodayDay(data, todayKey) || {};
     const days = Number(state.usageDays) === 30 ? 30 : 7;
-    const todayTokens = positive(totals.today_tokens) || positive(todayDay.tokens);
+    const todayTokens = resolveUsageTodayTokens(data, todayKey);
     const todayTurns = positive(todayDay.turns);
     const todayCost = positive(todayDay.cost_usd);
     const periodCost = positive(totals.cost_usd);
@@ -23621,6 +23800,36 @@ function thinkingFoldIsFollowing(isFollowing) {
       ${renderUsageExitTrafficCard(data)}
     `;
   }
+  let usageAnalyticsLiveRefreshTimer = null;
+  let usageAnalyticsLiveRefreshAt = 0;
+  function scheduleUsageAnalyticsRefresh(delay = 600) {
+    if (typeof usageVisible !== 'function' || !usageVisible()) return;
+    if (!(state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) return;
+    if (typeof refreshUsageAnalyticsOnly !== 'function') return;
+    const interval = Math.max(0, Number(delay) || 600);
+    const now = Date.now();
+    const run = () => {
+      usageAnalyticsLiveRefreshAt = Date.now();
+      state.usageAnalyticsStale = false;
+      void refreshUsageAnalyticsOnly({force: false, manual: false});
+    };
+    if (now - usageAnalyticsLiveRefreshAt >= interval) {
+      if (usageAnalyticsLiveRefreshTimer && typeof clearTimeout === 'function') {
+        clearTimeout(usageAnalyticsLiveRefreshTimer);
+        usageAnalyticsLiveRefreshTimer = null;
+      }
+      run();
+      return;
+    }
+    if (typeof setTimeout !== 'function') return;
+    if (usageAnalyticsLiveRefreshTimer && typeof clearTimeout === 'function') clearTimeout(usageAnalyticsLiveRefreshTimer);
+    usageAnalyticsLiveRefreshTimer = setTimeout(() => {
+      usageAnalyticsLiveRefreshTimer = null;
+      if (!usageVisible()) return;
+      if (!(state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) return;
+      run();
+    }, Math.max(50, interval - (now - usageAnalyticsLiveRefreshAt)));
+  }
   async function openUsageSheet(forceRefresh = false, initialTab = '', queryAgy = false) {
     state.budgetEditingId = '';
     state.gwDetailOpen = false;
@@ -23641,8 +23850,8 @@ function thinkingFoldIsFollowing(isFollowing) {
     const staleDays = hasAnalytics && Number(analytics.days) !== days;
     if (!hasAnalytics || staleDays) return refreshUsageView(forceRefresh, queryAgy, false);
     if (forceRefresh) return refreshUsageView(true, queryAgy, true);
-    if (state.usageAnalyticsStale) return refreshUsageAnalyticsOnly({force: false, manual: false});
     if (state.usageStale) return refreshUsageView(false, queryAgy, false);
+    if (state.usageAnalyticsStale) return refreshUsageAnalyticsOnly({force: false, manual: false});
     return true;
   }
   async function refreshUsageAnalyticsOnly(opts = {}) {
@@ -23710,6 +23919,9 @@ function thinkingFoldIsFollowing(isFollowing) {
     }
     const workbenchMounted = Boolean(usageBody()?.querySelector?.('[data-usage-workbench]'));
     if (!workbenchMounted && state.usageTab === 'analytics' && !quotaSnapshotOnly && !forceQuota) {
+      const currentAnalytics = state.usageCache?.analytics || state.usageCache?.usage || {};
+      const needsAnalytics = Boolean(state.usageAnalyticsStale) || Number(currentAnalytics.days) !== days;
+      if (!forceRefresh && !needsAnalytics) return true;
       return refreshUsageAnalyticsOnly({ force: forceRefresh, manual: forceRefresh });
     }
     if (!forceRefresh && !forceQuota && usageDaysSwitch?.days === days) {
@@ -23719,7 +23931,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const currentAnalytics = typeof currentUsageAnalytics === 'function'
       ? currentUsageAnalytics()
       : (state.usageCache?.analytics || state.usageCache?.usage || {});
-    const fetchNeeded = quotaSnapshotOnly || !state.usageCache || state.usageStale || forceRefresh || forceQuota || Number(currentAnalytics.days) !== days;
+    const fetchNeeded = quotaSnapshotOnly || !state.usageCache || state.usageStale || state.usageAnalyticsStale || forceRefresh || forceQuota || Number(currentAnalytics.days) !== days;
     if (!fetchNeeded) return true;
     const active = quotaSnapshotOnly ? null : (usageLoad?.seq === state.usageReqSeq ? usageLoad : null);
     const parallelStats = !quotaSnapshotOnly && forceRefresh && !forceQuota && active?.force;
@@ -23976,7 +24188,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       catch(err){showToast(err.message);return;}
     }
     const ctx=computeActiveContextStats(messages), groups=new Map(), subGroups=new Map();
-    const billMessages=messages.filter(m=>m.role==='assistant'&&!isFailedUsageStatus(m.status));
+    const billMessages=messages.filter(m=>m.role==='assistant'&&!isExcludedFailedUsage(m));
     let billCost=0,billCostKnown=true,mainTotalTokens=0;
     let subTotalTokens=0,subRunCount=0,subTotalCost=0;
     const phases=Object.fromEntries(phaseKeys.map(key=>[key,{tokens:0,cost_usd:0,estimated:false}]));
@@ -23990,7 +24202,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       for(const field of ['input_tokens','cached_tokens','output_tokens','cost_usd'])group[field]+=sm[field];
       let turnSubTokens=0,turnSubCount=0,turnSubCost=0;
       for(const run of Array.isArray(m.subagent_runs)?m.subagent_runs:[]){
-        if(isFailedUsageStatus(run?.status))continue;
+        if(isExcludedFailedUsage(run))continue;
         const input=positive(run?.input_tokens),cached=Math.min(input,positive(run?.cached_tokens)),output=positive(run?.output_tokens);
         const tokens=Math.max(input+output,positive(run?.stage_metrics?.total_tokens));
         const cost=positive(run?.cost_usd),runKnown=run?.stage_metrics?.cost_known!==false;
@@ -25988,9 +26200,9 @@ function thinkingFoldIsFollowing(isFollowing) {
       <div class="provider-dual-body" style="${providerDualGridStyle()}">
         <section class="provider-model-list" aria-label="模型目录" style="min-width:0;border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:9px">
           <div class="provider-model-list-head"><strong>模型目录</strong><span class="quota-note" data-provider-model-count>${models.length} 个模型</span></div>
-          <input type="search" class="clean-input" data-provider-model-search placeholder="搜索模型 ID…" autocomplete="off" aria-label="搜索模型 ID" style="font-size:16px" />
+          <input type="search" class="clean-input" data-provider-model-search placeholder="搜索模型 ID…" autocomplete="off" aria-label="搜索模型 ID" />
           <div class="provider-model-list-rows" data-provider-model-rows style="display:grid;gap:7px;max-height:330px;overflow-y:auto">${providerDualModelRowsHtml(draft)}</div>
-          <div class="provider-model-append" style="display:flex;gap:7px;flex-wrap:wrap"><input class="clean-input mono" data-provider-model-add placeholder="手动追加模型 ID" autocomplete="off" style="flex:1;min-width:140px;font-size:16px" /><button type="button" class="soft-btn is-sm" data-provider-model-add-btn>追加</button></div>
+          <div class="provider-model-append" style="display:flex;gap:7px;flex-wrap:wrap"><input class="clean-input mono" data-provider-model-add placeholder="手动追加模型 ID" autocomplete="off" style="flex:1;min-width:140px" /><button type="button" class="soft-btn is-sm" data-provider-model-add-btn>追加</button></div>
         </section>
         <section class="provider-model-params" data-provider-model-params aria-label="模型参数" style="min-width:0;border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:12px">${providerDualParamsHtml(draft)}</section>
       </div>
@@ -29875,9 +30087,10 @@ function thinkingFoldIsFollowing(isFollowing) {
   }
   function prefetchDetail(id, pc, opts = {}) {
     const interactive = Boolean(opts && opts.interactive);
+    const allowDataSaver = Boolean(opts && opts.allowDataSaver);
     const path = (pc ? '/api/pc/sessions/' : '/api/threads/') + encodeURIComponent(id);
     const row = (pc ? state.pcSessions : state.threads).find(item => item.id === id);
-    if (!row || !visiblePage() || !isDetailUnlocked() || navigator.connection?.saveData) return null;
+    if (!row || !visiblePage() || !isDetailUnlocked() || (!allowDataSaver && navigator.connection?.saveData)) return null;
     if (row.optimistic || state.pendingNewThreads?.has(id)) return null;
     if (!interactive && row.running) return null;
     const existing = prefetches.get(path);
@@ -29914,18 +30127,26 @@ function thinkingFoldIsFollowing(isFollowing) {
   function rememberOpen(id,pc){
     try{localStorage.setItem(lastOpenKey,JSON.stringify({id,pc}));}catch(_){}
   }
+  function idleWarmupLimit() {
+    const conn = typeof navigator !== 'undefined' ? (navigator.connection || navigator.mozConnection || navigator.webkitConnection) : null;
+    if (!conn) return IDLE_WARMUP_LIMIT;
+    const type = String(conn.effectiveType || '').toLowerCase();
+    const slow = Boolean(conn.saveData) || type === 'slow-2g' || type === '2g' || type === '3g' || /(?:^|-)2g$/.test(type) || /(?:^|-)3g$/.test(type);
+    return slow ? Math.min(IDLE_WARMUP_LIMIT, 2) : IDLE_WARMUP_LIMIT;
+  }
   function scheduleIdleDetail() {
     cancelIdleWarmup();
     const token = idleWarmupToken;
     const startNav = navigation;
     const canRun = () =>
       token === idleWarmupToken && navigation === startNav && !sending &&
-      visiblePage() && isDetailUnlocked() && !navigator.connection?.saveData;
+      visiblePage() && isDetailUnlocked();
     const work = async () => {
       idleWarmupIdleId = null;
       idleWarmupTimer = null;
       if (!canRun()) return;
       if (hydratePromise) { await hydratePromise; if (!canRun()) return; }
+      const warmupLimit = idleWarmupLimit();
       const queue = [];
       const seen = new Set();
       const pushTask = (id, pc) => {
@@ -29950,7 +30171,7 @@ function thinkingFoldIsFollowing(isFollowing) {
         if (typeof isThreadArchived === 'function' && isThreadArchived(t.id)) continue;
         (t.pinned ? pinned : normal).push(t);
       }
-      for (const t of [...pinned, ...normal].slice(0, IDLE_WARMUP_LIMIT)) {
+      for (const t of [...pinned, ...normal].slice(0, warmupLimit)) {
         pushTask(t.id, false);
       }
       if (!queue.length) return;
@@ -29959,15 +30180,31 @@ function thinkingFoldIsFollowing(isFollowing) {
         while (cursor < queue.length) {
           if (!canRun()) return;
           const item = queue[cursor++];
-          const pending = prefetchDetail(item.id, item.pc, { interactive: false });
+          const pending = prefetchDetail(item.id, item.pc, { interactive: false, allowDataSaver: true });
           if (pending) await pending;
         }
       };
       const workers = Math.min(IDLE_WARMUP_CONCURRENCY, queue.length);
       for (let i = 0; i < workers; i++) void runWorker();
     };
-    if (window.requestIdleCallback) idleWarmupIdleId = window.requestIdleCallback(work, { timeout: 1000 });
-    else idleWarmupTimer = setTimeout(work, 180);
+    const startWarmup = () => {
+      if (token !== idleWarmupToken) return;
+      if (window.requestIdleCallback) idleWarmupIdleId = window.requestIdleCallback(work, { timeout: 1200 });
+      else idleWarmupTimer = setTimeout(work, 240);
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (token !== idleWarmupToken) return;
+        requestAnimationFrame(() => {
+          if (token !== idleWarmupToken) return;
+          if (typeof document !== 'undefined' && document.readyState !== 'complete' && typeof window.addEventListener === 'function') {
+            window.addEventListener('load', () => { if (token === idleWarmupToken) startWarmup(); }, { once: true });
+            return;
+          }
+          startWarmup();
+        });
+      });
+    } else startWarmup();
   }
   function syncSelectedRow(){
     const box=$('threadList');if(!box)return false;
@@ -30523,8 +30760,14 @@ function thinkingFoldIsFollowing(isFollowing) {
   }
   function applyTurnUpdateToMessage(msg,event,opts={}){
     const heartbeat=Boolean(opts.heartbeat??event.type==='turn_heartbeat');
-    const result={ignored:false,shouldSchedule:false,contentChanged:false,telemetryVisualChanged:false,progressAdvanced:false,promptDispatchedChanged:false,lockQueueChanged:false};
+    const result={ignored:false,shouldSchedule:false,contentChanged:false,telemetryVisualChanged:false,progressAdvanced:false,promptDispatchedChanged:false,lockQueueChanged:false,usageChanged:false};
     if(!msg||msg.status==='cancelled'||isTerminalMessageStatus(msg.status))return {...result,ignored:true};
+    const usageFingerprint = target => [
+      target?.input_tokens, target?.cached_tokens, target?.output_tokens, target?.reasoning_tokens, target?.cost_usd,
+      target?.stage_metrics?.input_tokens, target?.stage_metrics?.cached_tokens, target?.stage_metrics?.output_tokens,
+      target?.stage_metrics?.reasoning_tokens, target?.stage_metrics?.cost_usd, target?.stage_metrics?.total_tokens
+    ].map(value => value ?? '').join('|');
+    const prevUsageFingerprint = usageFingerprint(msg);
     const prevTelemetryVisualFingerprint=turnTelemetryVisualFingerprint(msg);
     const metrics=event.telemetry?.stage_metrics||event.telemetry;
     if((event.telemetry?.prompt_dispatched||metrics?.prompt_dispatched)&&!msg._promptDispatched){
@@ -30610,6 +30853,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       &&!Object.hasOwn(event,'awaiting_input')&&!Object.hasOwn(event,'pending_question');
     const nonHeartbeatUpdate=!heartbeat&&!subagentClockOnly&&(event.type==='turn_update'||event.type==='turn_telemetry');
     result.telemetryVisualChanged=telemetryVisualChanged;
+    result.usageChanged=usageFingerprint(msg)!==prevUsageFingerprint;
     result.shouldSchedule=Boolean(result.contentChanged||telemetryVisualChanged||nonHeartbeatUpdate);
     return result;
   }
@@ -30907,6 +31151,13 @@ function thinkingFoldIsFollowing(isFollowing) {
           }
           if(update.shouldSchedule)scheduleTurn(m);
           else syncHeartbeatSubagentStats(m,msg,update);
+          if(update.usageChanged){
+            state.usageStale = true;
+            state.usageAnalyticsStale = true;
+            if (usageVisible() && (state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) {
+              if (typeof scheduleUsageAnalyticsRefresh === 'function') scheduleUsageAnalyticsRefresh();
+            }
+          }
         }
         if (m || heartbeat) {
           if (typeof syncStreamingMeters === 'function') syncStreamingMeters(); else syncControlsUI();
@@ -30979,10 +31230,14 @@ function thinkingFoldIsFollowing(isFollowing) {
         scheduleDiff(true);
         state.usageStale = true;
         state.usageAnalyticsStale = true;
-        if (usageVisible() && state.usageTab === 'analytics') {
-          state.usageAnalyticsStale = false;
-          if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
-          else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+        if (usageVisible() && (state.usageTab === 'analytics' || usageBody()?.querySelector?.('[data-usage-workbench]'))) {
+          if (typeof scheduleUsageAnalyticsRefresh === 'function') {
+            scheduleUsageAnalyticsRefresh();
+          } else {
+            state.usageAnalyticsStale = false;
+            if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
+            else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+          }
         }
         if(visiblePage())await selectThread(state.activeThreadId, false);
         else state.hiddenFinishedId=msg.thread_id;
@@ -36576,7 +36831,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       const missing = skillTargets.filter(t => !t.installed);
       const selected = new Set(Array.isArray(selectedIds) ? selectedIds.map(String) : []);
       const input = t => '<label class="chip-label"><input type="checkbox" data-skill-target="' + esc(t.id) + '" data-target-scope="' + esc(scope) + '"' +
-        (selected.has(t.id) ? ' checked' : '') + ' style="font-size:16px"> ' + esc(t.label || t.id) + '</label>';
+        (selected.has(t.id) ? ' checked' : '') + '> ' + esc(t.label || t.id) + '</label>';
       return '<div class="checkbox-group">' + installed.map(input).join('') + '</div>' +
         (missing.length ? '<details class="cli-missing-fold mcp-missing-targets"><summary>未安装 CLI（' + missing.length + '）</summary><div class="checkbox-group">' +
           missing.map(input).join('') + '</div></details>' : '');
@@ -36613,12 +36868,12 @@ function thinkingFoldIsFollowing(isFollowing) {
       const tags = Array.isArray(editor.tags) ? editor.tags.join(', ') : (editor.tags || '');
       return '<form id="skillEditorForm" class="form-wrap skill-editor-form">' +
         '<h4>' + (editing ? '编辑自定义技能' : '新建自定义技能') + '</h4>' +
-        '<label>名称<input id="skillEdName" class="soft-input" type="text" required value="' + esc(editor.name || '') + '" placeholder="技能名称" style="font-size:16px"></label>' +
+        '<label>名称<input id="skillEdName" class="soft-input" type="text" required value="' + esc(editor.name || '') + '" placeholder="技能名称"></label>' +
         '<label>标识 Slug<input id="skillEdSlug" class="soft-input" type="text" required value="' + esc(editor.slug || '') + '" placeholder="小写字母、数字或短横线"' +
-        (editing ? ' readonly' : '') + ' style="font-size:16px"></label>' +
-        '<label>简介<input id="skillEdDesc" class="soft-input" type="text" value="' + esc(editor.description || '') + '" placeholder="一句话说明技能用途" style="font-size:16px"></label>' +
-        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="输入标签，逗号分隔" style="font-size:16px"></label>' +
-        '<label>正文 Markdown<textarea id="skillEdBody" class="soft-input" rows="8" placeholder="填写技能说明与执行指令…" style="font-size:16px">' + esc(editor.body || '') + '</textarea></label>' +
+        (editing ? ' readonly' : '') + '></label>' +
+        '<label>简介<input id="skillEdDesc" class="soft-input" type="text" value="' + esc(editor.description || '') + '" placeholder="一句话说明技能用途"></label>' +
+        '<label>标签<input id="skillEdTags" class="soft-input" type="text" value="' + esc(tags) + '" placeholder="输入标签，逗号分隔"></label>' +
+        '<label>正文 Markdown<textarea id="skillEdBody" class="soft-input" rows="8" placeholder="填写技能说明与执行指令…">' + esc(editor.body || '') + '</textarea></label>' +
         '<div class="mcp-block"><span class="field-label">同步到 CLI 目标</span>' + targetChooser(editor.syncTargets, 'editor') + '</div>' +
         '<div class="card-actions"><button type="submit" id="skillEdSaveBtn" class="solid-btn">保存</button>' +
         '<button type="button" id="skillEdCancelBtn" class="soft-btn">取消</button></div></form>';
@@ -36646,7 +36901,7 @@ function thinkingFoldIsFollowing(isFollowing) {
           '</span><button type="button" class="soft-btn is-sm" data-detail-close>收起</button></div><pre class="skill-detail">' +
           esc(loading ? '正文加载中…' : (detailBody(s) || '暂无正文')) + '</pre>' + filesBlock(s) + '</div>';
         return '<div class="skill-row' + (expanded ? ' is-detail' : '') + '">' +
-          '<div class="skill-main"><label class="skill-check"><input type="checkbox" data-toggle="' + esc(id) + '"' + (on ? ' checked' : '') + ' style="font-size:16px"> ' +
+          '<div class="skill-main"><label class="skill-check"><input type="checkbox" data-toggle="' + esc(id) + '"' + (on ? ' checked' : '') + '> ' +
           '<span class="skill-name">' + esc(s.name || id) + '</span><span class="skill-layer">' + esc(layerLabel) + '</span>' + source + marketBadge(s) + syncedBadge(s) + '</label>' +
           (desc ? '<div class="skill-desc">' + esc(desc) + '</div>' : '') + '</div>' +
           '<div class="skill-row-actions"><button type="button" class="soft-btn is-sm' + (expanded ? ' is-active' : '') + '" data-detail="' + esc(id) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '">详情</button>' +
@@ -36664,7 +36919,7 @@ function thinkingFoldIsFollowing(isFollowing) {
         }).join('') +
           '<span class="ext-search-wrap"><span class="ext-search-icon" aria-hidden="true">' +
           '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="4"/><path d="m9.2 9.2 3.3 3.3"/></svg></span>' +
-          '<input type="search" class="skill-kw" placeholder="搜索技能…" value="' + esc(ui.keyword) + '" style="font-size:16px"></span>' +
+          '<input type="search" class="skill-kw" placeholder="搜索技能…" value="' + esc(ui.keyword) + '"></span>' +
           '<button type="button" id="skillNewBtn" class="soft-btn is-sm is-accent">新建自定义</button></div>' +
         editorHtml() + '<div class="skill-list">' + (rows || '<div class="empty">暂无匹配技能</div>') + '</div>';
       if (scrollContainer) scrollContainer.scrollTop = prevScrollTop;
@@ -41448,6 +41703,8 @@ function thinkingFoldIsFollowing(isFollowing) {
   const imDraftStore = new Map();
   const imClearFlags = new Map();
   const imDirtyFields = new Set();
+  const imCustomRouteState = new Map();
+  const imPermissionLabels = { delegate: '主审子做', auto: '读写执行', plan: '只读规划' };
   const imFormLabels = { wechat: '个人微信', feishu: '飞书', telegram: 'Telegram', defaults: 'IM 默认对话路由' };
   function imEscape(value) {
     const text = String(value == null ? '' : value);
@@ -41550,14 +41807,70 @@ function thinkingFoldIsFollowing(isFollowing) {
     const scope = instance.push_scope === 'all' ? 'all' : instance.push_scope === 'off' ? 'off' : 'bound_only';
     return ({ bound_only: '仅本通道对话', all: '全站网页通知', off: '关闭主动推送' })[scope];
   }
+  function imPermissionLabel(value) {
+    return imPermissionLabels[String(value || '')] || imPermissionLabels.auto;
+  }
+  function imHasSavedCustomRoute(instance) {
+    const route = instance?.route_defaults || {};
+    const defaults = imConfig().defaults || {};
+    const engine = String(route.engine || 'auto');
+    if (engine && engine !== 'auto' && engine !== String(defaults.engine || 'auto')) return true;
+    if (route.model && String(route.model) !== String(defaults.model || '')) return true;
+    if (route.effort && String(route.effort) !== String(defaults.effort || '')) return true;
+    if (route.workspace_dir && String(route.workspace_dir) !== String(defaults.workspace_dir || '')) return true;
+    const permission = String(route.permission_mode || 'auto');
+    if (permission && permission !== 'auto' && permission !== String(defaults.permission_mode || 'auto')) return true;
+    if (route.account_mode === 'fixed' && String(defaults.account_mode || 'auto') !== 'fixed') return true;
+    return false;
+  }
+  function imCustomRouteOpen(instance) {
+    const id = String(instance?.id || '');
+    if (imCustomRouteState.has(id)) return Boolean(imCustomRouteState.get(id));
+    return imHasSavedCustomRoute(instance);
+  }
+  function imModelLabel(spec, modelId) {
+    const id = String(modelId || '').trim();
+    if (!id) return '';
+    const rows = [...(spec?.preset_models || []), ...(spec?.models || []), ...(spec?.available_models || [])];
+    const found = rows.find(row => String(typeof row === 'string' ? row : row?.id || row?.model || '').trim() === id);
+    if (found && typeof found !== 'string') return String(found.label || found.name || id);
+    return id;
+  }
+  function imCurrentWebSummary() {
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const engineId = String(store.selectedEngine || '').trim();
+    const engines = Array.isArray(store.engines) ? store.engines : [];
+    const engineRow = engineId ? (engines.find(item => item && String(item.id) === engineId) || imEngineSpec(engineId) || {}) : {};
+    const engineName = String(engineRow.name || engineRow.title || '').trim();
+    const modelLabel = imModelLabel(engineRow, store.selectedModel);
+    const parts = [];
+    if (engineName) parts.push(engineName);
+    if (modelLabel) parts.push(modelLabel);
+    const modeLabel = imPermissionLabels[String(store.permissionMode || '')];
+    if (modeLabel) parts.push(modeLabel);
+    if (!parts.length) return '与网页对话保持一致';
+    return `当前：${parts.join(' · ')}`;
+  }
   function imRouteSummary(instance) {
+    if (!imCustomRouteOpen(instance)) return '跟随网页当前设置';
     const route = instance.route_defaults || {};
-    return `${route.engine || 'auto'} · ${route.model || '默认模型'} · ${route.permission_mode || 'auto'}`;
+    const engine = String(route.engine || 'auto');
+    const engineOptions = imEngineOptions();
+    let engineLabel = engineOptions.find(([id]) => id === engine)?.[1] || '';
+    if (!engineLabel) engineLabel = engine === 'auto' ? '跟随网页当前服务' : engine;
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const specEngine = engine === 'auto' ? String(store.selectedEngine || '') : engine;
+    const modelLabel = imModelLabel(imEngineSpec(specEngine), route.model) || '默认模型';
+    const modeLabel = imPermissionLabel(route.permission_mode);
+    return `${engineLabel} · ${modelLabel} · ${modeLabel}`;
+  }
+  function imRouteTagSummary(instance) {
+    return imCustomRouteOpen(instance) ? imRouteSummary(instance) : '跟随网页设置';
   }
   function renderImInstanceBar() {
     return `<div class="im-instance-bar" role="tablist" aria-label="IM 实例">${imInstances().map(instance => {
       const state = imRuntimeState(instance), active = instance.id === imActive()?.id;
-      return `<button type="button" role="tab" class="im-instance-tab${active ? ' is-active' : ''}" data-im-tab="${imEscape(instance.id)}" aria-selected="${active}"><span class="im-tab-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><span class="im-tab-copy"><span class="im-tab-name">${imEscape(instance.name || imChannelNames[instance.type])}</span><span class="im-tab-state"><i class="im-dot ${state.dot}"></i>${imEscape(state.label)}</span><span class="im-route-tag">${imEscape(imRouteSummary(instance))}</span></span></button>`;
+      return `<button type="button" role="tab" class="im-instance-tab${active ? ' is-active' : ''}" data-im-tab="${imEscape(instance.id)}" aria-selected="${active}"><span class="im-tab-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><span class="im-tab-copy"><span class="im-tab-name">${imEscape(instance.name || imChannelNames[instance.type])}</span><span class="im-tab-state"><i class="im-dot ${state.dot}"></i>${imEscape(state.label)}</span><span class="im-route-tag">${imEscape(imRouteTagSummary(instance))}</span></span></button>`;
     }).join('')}</div><div class="im-add-row">${imChannelOrder.map(type => `<button type="button" class="soft-btn is-sm" data-im-action="add" data-im-channel="${type}">+ 新增${imChannelNames[type]}</button>`).join('')}</div>`;
   }
   function imSwitch(instance, field, label) {
@@ -41578,10 +41891,12 @@ function thinkingFoldIsFollowing(isFollowing) {
   function imEngineOptions() {
     const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
     const engines = Array.isArray(store.engines) ? store.engines : [];
-    return [['auto', '自动跟随主力引擎'], ...engines.filter(item => item && item.id).map(item => [String(item.id), item.name || item.title || String(item.id)])];
+    return [['auto', '跟随网页当前服务'], ...engines.filter(item => item && item.id).map(item => [String(item.id), item.name || item.title || String(item.id)])];
   }
   function imModelOptions(engine) {
-    const spec = imEngineSpec(engine === 'auto' ? '' : engine), values = [];
+    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
+    const target = engine === 'auto' ? String(store.selectedEngine || '') : String(engine || '');
+    const spec = imEngineSpec(target), values = [];
     const append = row => {
       const id = String(typeof row === 'string' ? row : row?.id || row?.model || '').trim();
       if (!id || values.some(item => item[0] === id)) return;
@@ -41593,14 +41908,15 @@ function thinkingFoldIsFollowing(isFollowing) {
   }
   function imAccountOptions(engine) {
     const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
-    const spec = imEngineSpec(engine === 'auto' ? '' : engine), values = [];
+    const target = engine === 'auto' ? String(store.selectedEngine || '') : String(engine || '');
+    const spec = imEngineSpec(target), values = [];
     const append = row => {
       const id = String(row?.id || row?.account_id || row?.account || '').trim();
       if (!id || values.some(item => item[0] === id)) return;
       values.push([id, String(row.label || row.name || row.account_label || id)]);
     };
     for (const row of spec.accounts || []) append(row);
-    const group = store.engineAccounts?.[engine];
+    const group = store.engineAccounts?.[target];
     for (const row of group?.items || group?.accounts || []) append(row);
     return values;
   }
@@ -41613,6 +41929,7 @@ function thinkingFoldIsFollowing(isFollowing) {
   }
   function renderImRoute(instance) {
     const route = instance.route_defaults || {}, engine = String(route.engine || 'auto');
+    const customOpen = imCustomRouteOpen(instance);
     const models = imModelOptions(engine), accounts = imAccountOptions(engine);
     const engineOptions = imEngineOptions();
     if (engine !== 'auto' && !engineOptions.some(([id]) => id === engine)) engineOptions.push([engine, `${engine}（当前不可用）`]);
@@ -41622,15 +41939,17 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (workspace && !workspaces.some(([id]) => id === workspace)) workspaces.push([workspace, workspace]);
     const permission = ['auto', 'plan', 'delegate'].includes(route.permission_mode) ? route.permission_mode : 'auto';
     const accountMode = route.account_mode === 'fixed' ? 'fixed' : 'auto';
-    return `<section class="im-route-section" aria-labelledby="${imTitleId(instance.id)}Route"><div class="im-section-head"><h6 id="${imTitleId(instance.id)}Route">模型与干活方式</h6><span class="im-route-summary">${imEscape(imRouteSummary(instance))}</span></div><div class="im-route-grid">
-      <label class="im-field"><span class="im-field-label">对话引擎</span><select class="clean-input" name="route_engine" data-im-input="route_engine">${imOptions(engineOptions, engine)}</select></label>
-      <label class="im-field"><span class="im-field-label">模型</span><select class="clean-input" name="route_model" data-im-input="route_model" data-im-model-select>${imOptions(models, route.model, '跟随引擎默认模型')}</select><input class="clean-input im-custom-model" name="route_model_custom" value="" placeholder="或手工输入模型 ID" autocomplete="off" data-im-input="route_model_custom" /></label>
-      <label class="im-field"><span class="im-field-label">思考深度</span><select class="clean-input" name="route_effort" data-im-input="route_effort">${imOptions(['', 'low', 'medium', 'high', 'xhigh'].map(id => [id, id ? id : '默认']), route.effort)}</select></label>
-      <label class="im-field"><span class="im-field-label">干活方式</span><select class="clean-input" name="route_permission_mode" data-im-input="route_permission_mode">${imOptions([['delegate', 'delegate · 主审子做'], ['auto', 'auto · 读写执行'], ['plan', 'plan · 只读规划']], permission)}</select></label>
-      <label class="im-field im-field-wide"><span class="im-field-label">工作区</span><select class="clean-input" name="route_workspace_dir" data-im-input="route_workspace_dir">${imOptions(workspaces, workspace, workspaces.length ? '跟随全局默认工作区' : '暂无可用工作区')}</select></label>
+    const summary = customOpen ? imRouteSummary(instance) : `跟随网页当前设置（${imCurrentWebSummary()}）`;
+    const effortOptions = [['', '默认'], ['low', '低 (low)'], ['medium', '中 (medium)'], ['high', '高 (high)'], ['xhigh', '极高 (xhigh)']];
+    return `<section class="im-route-section" aria-labelledby="${imTitleId(instance.id)}Route"><div class="im-section-head"><div class="im-route-head-copy"><h6 id="${imTitleId(instance.id)}Route">模型与执行模式</h6><span class="im-route-summary">${imEscape(summary)}</span></div><div class="im-cap-item im-route-switch"><span class="im-cap-label">单独指定模型与模式</span><button type="button" class="setting-switch" role="switch" aria-checked="${customOpen}" aria-label="单独指定模型与模式" data-im-action="toggle-custom-route"><span class="switch-thumb"></span></button></div></div><div class="im-route-body" data-im-route-body${customOpen ? '' : ' hidden'}><div class="im-route-grid">
+      <label class="im-field"><span class="im-field-label">模型服务</span><select class="clean-input" name="route_engine" data-im-input="route_engine">${imOptions(engineOptions, engine)}</select></label>
+      <label class="im-field"><span class="im-field-label">模型</span><select class="clean-input" name="route_model" data-im-input="route_model" data-im-model-select>${imOptions(models, route.model, '默认模型')}</select><input class="clean-input im-custom-model" name="route_model_custom" value="" placeholder="或手工输入模型 ID" autocomplete="off" data-im-input="route_model_custom" /></label>
+      <label class="im-field"><span class="im-field-label">思考深度</span><select class="clean-input" name="route_effort" data-im-input="route_effort">${imOptions(effortOptions, route.effort)}</select></label>
+      <label class="im-field"><span class="im-field-label">执行模式</span><select class="clean-input" name="route_permission_mode" data-im-input="route_permission_mode">${imOptions([['delegate', '主审子做'], ['auto', '读写执行'], ['plan', '只读规划']], permission)}</select></label>
+      <label class="im-field im-field-wide"><span class="im-field-label">工作区</span><select class="clean-input" name="route_workspace_dir" data-im-input="route_workspace_dir">${imOptions(workspaces, workspace, workspaces.length ? '跟随网页当前工作区' : '暂无可用工作区')}</select></label>
       <label class="im-field"><span class="im-field-label">账号策略</span><select class="clean-input" name="route_account_mode" data-im-input="route_account_mode">${imOptions([['auto', '自动选号'], ['fixed', '固定账号']], accountMode)}</select></label>
       <label class="im-field"><span class="im-field-label">固定账号</span><select class="clean-input" name="route_account" data-im-input="route_account" data-im-account-select${accountMode === 'fixed' ? '' : ' disabled'}>${imOptions(accounts, route.account, '自动选择')}</select></label>
-    </div><p class="im-danger-tip" data-im-permission-tip${permission === 'auto' ? '' : ' hidden'}>高权限提示：auto 会读写文件并执行命令；请只允许可信会话，不确定时选 plan 或 delegate。</p></section>`;
+    </div><p class="im-danger-tip" data-im-permission-tip${customOpen && permission === 'auto' ? '' : ' hidden'}>高权限提示：「读写执行」会直接读写文件并运行命令；请仅用于可信聊天，不确定时建议选「只读规划」或「主审子做」。</p></div></section>`;
   }
   function renderImWechatLogin(instance) {
     if (imQrState && imQrState.instanceId === instance.id) return `<div class="im-login-card" data-im-qr-panel>${renderImQrImage()}</div>`;
@@ -41670,17 +41989,11 @@ function thinkingFoldIsFollowing(isFollowing) {
   function renderImInstancePanel(instance) {
     return `<div class="im-channel-panel" role="tabpanel" data-im-panel="${imEscape(instance.id)}" aria-labelledby="${imTitleId(instance.id)}"><div class="im-panel-head"><div class="im-panel-brand"><span class="im-channel-icon is-${instance.type}">${imChannelIcons[instance.type]}</span><div><h5 id="${imTitleId(instance.id)}">${imEscape(instance.name || imChannelNames[instance.type])}</h5><p>${imEscape(imChannelMeta[instance.type].subtitle)}</p></div></div><div class="im-panel-head-actions">${imSwitch(instance, 'enabled', '启用此实例')}</div></div><form class="im-form" data-im-form="${imEscape(instance.id)}"><div class="im-form-grid"><label class="im-field im-field-wide"><span class="im-field-label">实例备注名</span><input class="clean-input" name="name" value="${imEscape(instance.name || '')}" placeholder="输入通道名称" autocomplete="off" data-im-input="name" /></label></div><div class="im-cap-row">${imSwitch(instance, 'chat_enabled', '允许双向对话')}</div>${renderImScope(instance)}${renderImCredentials(instance)}${renderImRoute(instance)}<div class="im-form-actions"><button type="submit" class="soft-btn is-sm is-accent" data-im-submit="${imEscape(instance.id)}">保存此实例</button><button type="button" class="soft-btn is-sm" data-im-action="test">发送测试</button>${instance.type !== 'wechat' ? '<button type="button" class="soft-btn is-sm" data-im-action="verify">验证</button>' : ''}<button type="button" class="soft-btn is-sm is-danger" data-im-action="delete">删除实例</button></div></form>${renderImPairing(instance)}${imRuntimeNote(instance)}</div>`;
   }
-  function renderImDefaultsForm() {
-    const defaults = imConfig().defaults, engine = String(defaults.engine || 'auto');
-    const store = typeof state !== 'undefined' && state && typeof state === 'object' ? state : {};
-    const workspaces = (Array.isArray(store.workspaces) ? store.workspaces : []).filter(item => item && (item.path || item.dir)).map(item => [String(item.path || item.dir), String(item.name || item.path || item.dir)]);
-    return `<form class="im-form im-defaults-form" data-im-form="defaults"><div class="im-route-grid"><label class="im-field"><span class="im-field-label">全局默认引擎</span><select class="clean-input" name="engine" data-im-input="engine">${imOptions(imEngineOptions(), engine)}</select></label><label class="im-field"><span class="im-field-label">全局默认模型</span><select class="clean-input" name="model" data-im-input="model">${imOptions(imModelOptions(engine), defaults.model, '跟随引擎默认模型')}</select></label><label class="im-field"><span class="im-field-label">全局默认思考深度</span><select class="clean-input" name="effort" data-im-input="effort">${imOptions(['', 'low', 'medium', 'high', 'xhigh'].map(id => [id, id || '默认']), defaults.effort)}</select></label><label class="im-field"><span class="im-field-label">全局默认干活方式</span><select class="clean-input" name="permission_mode" data-im-input="permission_mode">${imOptions([['delegate', 'delegate · 主审子做'], ['auto', 'auto · 读写执行'], ['plan', 'plan · 只读规划']], defaults.permission_mode)}</select></label><label class="im-field im-field-wide"><span class="im-field-label">全局默认工作区</span><select class="clean-input" name="workspace_dir" data-im-input="workspace_dir">${imOptions(workspaces, defaults.workspace_dir, '跟随系统默认')}</select></label></div><div class="im-form-actions"><button type="submit" class="soft-btn is-sm" data-im-submit="defaults">保存全局默认</button></div></form>`;
-  }
   function renderImChannelsBlock() {
     const config = imConfig(), instances = config.instances;
     const enabledCount = instances.filter(item => item.enabled).length;
     const statusText = imActionNotice.text || (imChannelsLoading ? '正在读取通道配置…' : '');
-    return `<section class="setting-card im-channels-card" aria-labelledby="imChannelsHeading"><div class="im-card-head"><div class="im-card-title-wrap"><div class="im-card-title-row"><h4 id="imChannelsHeading">IM 聊天通道</h4><span class="push-status-pill${enabledCount ? ' is-ok' : ''}" data-im-enabled-count>${enabledCount ? `已启用 ${enabledCount} 个实例` : '未启用'}</span></div><p class="im-card-sub">每个实例独立登录、配对并选择模型与干活方式</p></div><div class="im-card-head-actions"><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="all">测试已启用</button><button type="button" class="soft-btn is-sm" data-im-action="refresh">刷新</button></div></div>${config.leader === false ? '<p class="im-leader-banner" role="alert">正在平滑更新服务，通道配置将在主服务就绪后生效。</p>' : ''}<p id="imActionStatus" class="push-action-status${imActionNotice.isError ? ' is-error' : ''}" role="status" aria-live="polite" data-im-status-text>${imEscape(statusText)}</p>${renderImInstanceBar()}${imActive() ? renderImInstancePanel(imActive()) : '<p class="im-channel-note">暂无实例，请先新增一个聊天通道。</p>'}<details class="setting-fold im-sub-fold"><summary>全局默认对话路由</summary><div class="im-sub-fold-body">${renderImDefaultsForm()}</div></details></section>`;
+    return `<section class="setting-card im-channels-card" aria-labelledby="imChannelsHeading"><div class="im-card-head"><div class="im-card-title-wrap"><div class="im-card-title-row"><h4 id="imChannelsHeading">IM 聊天通道</h4><span class="push-status-pill${enabledCount ? ' is-ok' : ''}" data-im-enabled-count>${enabledCount ? `已启用 ${enabledCount} 个实例` : '未启用'}</span></div><p class="im-card-sub">每个实例独立登录、配对，默认跟随网页当前模型与执行模式</p></div><div class="im-card-head-actions"><button type="button" class="soft-btn is-sm" data-im-action="test" data-im-channel="all">测试已启用</button><button type="button" class="soft-btn is-sm" data-im-action="refresh">刷新</button></div></div>${config.leader === false ? '<p class="im-leader-banner" role="alert">正在平滑更新服务，通道配置将在主服务就绪后生效。</p>' : ''}<p id="imActionStatus" class="push-action-status${imActionNotice.isError ? ' is-error' : ''}" role="status" aria-live="polite" data-im-status-text>${imEscape(statusText)}</p>${renderImInstanceBar()}${imActive() ? renderImInstancePanel(imActive()) : '<p class="im-channel-note">暂无实例，请先新增一个聊天通道。</p>'}</section>`;
   }
   function imCaptureTransientState() {
     const root = imQuery('#imChannelsBlock');
@@ -41714,6 +42027,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     for (const name of names) {
       for (const field of imDirtyFields) if (field.startsWith(`${name}:`)) imDirtyFields.delete(field);
       imDraftStore.delete(name);
+      imCustomRouteState.delete(name);
       for (const flag of imClearFlags.keys()) if (flag.startsWith(`${name}:`)) imClearFlags.delete(flag);
     }
   }
@@ -41971,7 +42285,8 @@ function thinkingFoldIsFollowing(isFollowing) {
     return [...imClearFlags.keys()].some(flag => flag.startsWith(`${key}:`));
   }
   function getImDirtyItems() {
-    const keys = [...imInstances().map(item => String(item.id)), 'defaults'];
+    const keys = imInstances().map(item => String(item.id));
+    if (imQuery('form[data-im-form="defaults"]')) keys.push('defaults');
     return keys.filter(key => imIsFormDirty(key)).map(key => ({ kind: key, key, label: key === 'defaults' ? imFormLabels.defaults : `${imFindInstance(key)?.name || imChannelNames[imFindInstance(key)?.type]} · ${imFindInstance(key)?.type === 'wechat' ? '微信' : imChannelNames[imFindInstance(key)?.type]}`, form: key === 'defaults' ? imQuery('form[data-im-form="defaults"]') : imCurrentForm(key) }));
   }
   function imBuildPatch(key, values) {
@@ -42033,7 +42348,7 @@ function thinkingFoldIsFollowing(isFollowing) {
   async function handleImChannelsSubmit(form) {
     if (!form || !form.matches?.('form[data-im-form]')) return false;
     const key = form.dataset.imForm, button = form.querySelector('[data-im-submit]') || form.querySelector('[type="submit"]');
-    const result = await runImChannelAction(button, '保存中…', async () => { await imSaveInstance(key, imCollectValues(key)); return { ok: true }; }, key === 'defaults' ? '全局默认已保存。' : '此实例配置已保存。');
+    const result = await runImChannelAction(button, '保存中…', async () => { await imSaveInstance(key, imCollectValues(key)); return { ok: true }; }, '此实例配置已保存。');
     if (!result) return false;
     if (typeof markSettingsSavedFlash === 'function') markSettingsSavedFlash('已保存');
     if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
@@ -42046,7 +42361,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     const models = imModelOptions(engine), route = instance?.route_defaults || {};
     if (model) {
       const current = custom && String(custom.value || '').trim() ? String(custom.value).trim() : String(model.value || route.model || '');
-      model.innerHTML = imOptions(models, current, '跟随引擎默认模型');
+      model.innerHTML = imOptions(models, current, '默认模型');
     }
     const account = form.elements.route_account;
     if (account) {
@@ -42054,7 +42369,32 @@ function thinkingFoldIsFollowing(isFollowing) {
       account.disabled = form.elements.route_account_mode?.value !== 'fixed';
     }
     const permission = form.elements.route_permission_mode?.value, tip = form.querySelector('[data-im-permission-tip]');
-    if (tip) tip.hidden = permission !== 'auto';
+    if (tip) tip.hidden = !imCustomRouteOpen(instance) || permission !== 'auto';
+  }
+  function handleImCustomRouteToggle(button) {
+    const form = button.closest?.('form[data-im-form]') || imCurrentForm(imActive()?.id);
+    const instance = imFindInstance(form?.dataset.imForm) || imActive();
+    if (!instance) return;
+    const id = String(instance.id);
+    const nextOpen = !imCustomRouteOpen(instance);
+    imCustomRouteState.set(id, nextOpen);
+    if (!nextOpen && form) {
+      const resetFields = {
+        route_engine: 'auto', route_model: '', route_model_custom: '', route_effort: '',
+        route_workspace_dir: '', route_permission_mode: 'auto', route_account_mode: 'auto', route_account: ''
+      };
+      for (const [name, value] of Object.entries(resetFields)) {
+        const field = form.elements[name];
+        if (field) field.value = value;
+      }
+      for (const [name, value] of Object.entries(resetFields)) {
+        if (name === 'route_model_custom') { imDirtyFields.delete(`${id}:${name}`); continue; }
+        if (value !== imSavedFieldValue(id, name)) imDirtyFields.add(`${id}:${name}`);
+        else imDirtyFields.delete(`${id}:${name}`);
+      }
+    }
+    refreshImChannelsBlock();
+    if (typeof syncSettingsSaveBar === 'function') syncSettingsSaveBar();
   }
   async function handleImQrStart(button) {
     if (imBusyKey === 'qr-start') return;
@@ -42173,6 +42513,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     if (action === 'test') return handleImTest(button);
     if (action === 'verify') return handleImVerify(button);
     if (action === 'clear-secret') return handleImClearSecret(button);
+    if (action === 'toggle-custom-route') return handleImCustomRouteToggle(button);
     if (action === 'qr-start') return handleImQrStart(button);
     if (action === 'qr-cancel') { stopImQrPolling(); refreshImChannelsBlock(); setImActionNotice('已取消扫码。'); return; }
     if (action === 'logout') return handleImLogout(button);
@@ -42248,7 +42589,10 @@ function initUxEnhancements() {
     style.textContent = `
 .ux-palette-mask{box-sizing:border-box;position:fixed;inset:var(--visual-top,0px) 0 auto;z-index:9998;height:var(--visual-height,100dvh);background:rgba(10,12,18,.48);display:flex;align-items:flex-start;justify-content:center;padding-top:min(12vh,calc(var(--visual-height,100dvh) * .12));padding-bottom:env(safe-area-inset-bottom)}
 .ux-palette{box-sizing:border-box;width:min(620px,92vw);max-height:min(66vh,calc(var(--visual-height,100dvh) - min(12vh,calc(var(--visual-height,100dvh) * .12)) - 12px - env(safe-area-inset-bottom)));display:flex;flex-direction:column;min-height:0;background:var(--bg,#fff);color:var(--ink,#111);border:1px solid var(--line,#e5e7eb);border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,.28);overflow:hidden}
-.ux-palette-inp{width:100%;border:0;outline:0;background:transparent;color:inherit;font-size:16px;padding:15px 16px;border-bottom:1px solid var(--line,#eee)}
+.ux-palette-inp{width:100%;border:0;outline:0;background:transparent;color:inherit;font-size:14px;padding:15px 16px;border-bottom:1px solid var(--line,#eee)}
+/* 智能分端自适应：非苹果触屏 13.5px，仅苹果触屏保留 16px 防止 Safari 聚焦自动放大。 */
+@media (pointer:coarse){:root:not(.is-apple-touch) .ux-palette-inp{font-size:13.5px}}
+:root.is-apple-touch .ux-palette-inp{font-size:16px}
 .ux-palette-list{flex:1 1 auto;min-height:0;overflow:auto;padding:6px}
 .ux-palette-group{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-3,#8b8f96);padding:8px 10px 4px}
 /* 基础 transition 不含 transform：触屏下完全不依赖缩放动画。 */
@@ -43512,7 +43856,8 @@ html.mc-paused .ux-undo-toast{animation:none}
       '.wb-diff code.da-row.da-meta{opacity:.9}',
       '.wb-diff code.da-row.has-annotation{box-shadow:inset 3px 0 0 var(--accent,#4f63eb)}',
       '.da-plus{flex:0 0 20px;width:20px;height:1.6em;margin:0;padding:0;border:0;background:transparent;color:var(--text,var(--ink,#141824));opacity:.28;cursor:pointer;font:600 14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}',
-      '.da-row:hover .da-plus,.da-plus:focus-visible{opacity:1;color:var(--accent,#4f63eb)}',
+      '.da-plus:focus-visible{opacity:1;color:var(--accent,#4f63eb)}',
+      '@media (hover: hover) and (pointer: fine){.da-row:hover .da-plus{opacity:1;color:var(--accent,#4f63eb)}}',
       '.da-ln{flex:0 0 3.4em;text-align:right;padding-right:.55em;color:var(--text,var(--ink,#141824));opacity:.45;user-select:none;-webkit-user-select:none}',
       '.da-code{flex:1 1 auto;white-space:pre}',
       '.da-bubble,.da-editor{white-space:normal;font:13px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:left}',
@@ -43524,12 +43869,12 @@ html.mc-paused .ux-undo-toast{animation:none}
       '.da-bubble-text{margin:0 0 6px;white-space:pre-wrap;overflow-wrap:anywhere}',
       '.da-bubble-actions{display:flex;flex-wrap:wrap;gap:6px}',
       '.da-editor{margin:4px 8px 8px 40px;padding:8px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:9px;background:var(--surface,#fff);color:var(--text,var(--ink,#141824));box-shadow:0 6px 18px rgba(0,0,0,.08)}',
-      '.da-input{display:block;width:100%;box-sizing:border-box;min-height:64px;max-height:38vh;padding:8px 9px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:7px;background:var(--bg,#f6f7fa);color:var(--text,var(--ink,#141824));font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:16px;line-height:1.5;resize:vertical;outline:none}',
+      '.da-input{display:block;width:100%;box-sizing:border-box;min-height:64px;max-height:38vh;padding:8px 9px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:7px;background:var(--bg,#f6f7fa);color:var(--text,var(--ink,#141824));font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:13px;line-height:1.5;resize:vertical;outline:none}',
       '.da-input:focus{border-color:var(--accent,#4f63eb);box-shadow:0 0 0 2px rgba(79,99,235,.16)}',
       '.da-editor-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:7px}',
       '.da-hint{flex:1 1 100%;color:var(--text,var(--ink,#141824));opacity:.55;font-size:11.5px;order:-1}',
       '.da-action{border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:6px;background:var(--bg,#f6f7fa);color:var(--text,var(--ink,#141824));padding:5px 9px;font:500 12.5px/1.25 inherit;cursor:pointer;white-space:normal}',
-      '.da-action:hover{border-color:var(--accent,#4f63eb)}',
+      '@media (hover: hover) and (pointer: fine){.da-action:hover{border-color:var(--accent,#4f63eb)}}',
       '.da-action[disabled]{opacity:.45;cursor:not-allowed}',
       '.da-primary{background:var(--accent,#4f63eb);border-color:var(--accent,#4f63eb);color:#fff}',
       '.da-danger{color:#d94862}',
@@ -43545,12 +43890,14 @@ html.mc-paused .ux-undo-toast{animation:none}
       '.da-range-badge{flex:0 0 auto;padding:1px 7px;border-radius:999px;background:color-mix(in srgb,var(--accent,#4f63eb) 12%,transparent);color:var(--accent,#4f63eb);font:600 11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}',
       '.da-turn-filter{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 8px;padding:3px;border:1px solid var(--border,var(--line,rgba(15,23,42,.14)));border-radius:999px;background:var(--surface,#fff);color:var(--text,var(--ink,#141824));width:max-content;max-width:100%}',
       '.da-turn-tab{border:0;border-radius:999px;background:transparent;color:var(--text,var(--ink,#141824));padding:5px 12px;font:500 12.5px/1.4 inherit;cursor:pointer;white-space:nowrap;opacity:.72;transition:opacity .16s ease,transform .16s ease,background-color .16s ease,color .16s ease;will-change:transform}',
-      '.da-turn-tab:hover{opacity:1}',
+      '@media (hover: hover) and (pointer: fine){.da-turn-tab:hover{opacity:1}}',
       '.da-turn-tab:active{transform:scale(.97)}',
       '.da-turn-tab.is-on{background:var(--accent,#4f63eb);color:#fff;opacity:1}',
       '.da-turn-note{flex:1 1 100%;padding:0 9px 3px;color:var(--text,var(--ink,#141824));opacity:.6;font-size:11.5px}',
       ':root[data-theme="dark"] .da-turn-filter{background:var(--surface,#161922);border-color:rgba(255,255,255,.10)}',
-      '@media (max-width:640px){.da-turn-filter{width:100%}.da-turn-tab{flex:1 1 auto}}'
+      '@media (max-width:640px){.da-turn-filter{width:100%}.da-turn-tab{flex:1 1 auto}}',
+      '@media (pointer: coarse){:root:not(.is-apple-touch) .da-input{font-size:13.5px}}',
+      ':root.is-apple-touch .da-input{font-size:16px !important}'
     ].join('\n');
     const head = doc.head || doc.documentElement;
     if (head && typeof head.appendChild === 'function') head.appendChild(style);
@@ -44667,6 +45014,19 @@ html.mc-paused .ux-undo-toast{animation:none}
   }
   const viewportWidth = () => (typeof window !== 'undefined' ? Number(window.innerWidth) || 0 : 0);
   const isMobile = () => viewportWidth() < 768;
+  const INPUT_STYLE_ID = 'mcb-input-adaptive-style';
+  function ensureInputStyle() {
+    if (typeof document === 'undefined' || !document) return;
+    if (document.getElementById(INPUT_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = INPUT_STYLE_ID;
+    style.textContent = `
+#multiChatBoard .mcb-input,.mcb-input{font-size:13px}
+@media (pointer:coarse){:root:not(.is-apple-touch) #multiChatBoard .mcb-input,:root:not(.is-apple-touch) .mcb-input{font-size:13.5px}}
+:root.is-apple-touch #multiChatBoard .mcb-input,:root.is-apple-touch .mcb-input{font-size:16px}
+`;
+    (document.head || document.documentElement).appendChild(style);
+  }
   const TOOLBAR = [
     '<header class="mcb-bar">',
     '<div class="mcb-bar-left">',
@@ -44697,6 +45057,7 @@ html.mc-paused .ux-undo-toast{animation:none}
   function mount() {
     if (typeof document === 'undefined' || !document) return null;
     if (board.el && board.mounted) return board.el;
+    ensureInputStyle();
     let el = document.getElementById('multiChatBoard');
     if (!el) {
       const stage = document.getElementById('mainStage') || document.body || document.documentElement;
@@ -44902,7 +45263,7 @@ html.mc-paused .ux-undo-toast{animation:none}
       '</div>',
       '<div class="mcb-body"><div class="mcb-wait">加载中…</div></div>',
       '<div class="mcb-foot"><div class="mcb-composer">',
-      '<textarea class="mcb-input" rows="1" style="font-size:16px" placeholder="输入消息…"></textarea>',
+      '<textarea class="mcb-input" rows="1" placeholder="输入消息…"></textarea>',
       '<div class="mcb-composer-acts">',
       '<button type="button" class="mcb-stop" title="停止生成" aria-label="停止生成" hidden>' + svgIcon('stop') + '</button>',
       '<button type="button" class="mcb-send" title="发送" aria-label="发送">' + svgIcon('send') + '</button>',
@@ -46320,9 +46681,8 @@ html.mc-paused .ux-undo-toast{animation:none}
     panel.appendChild(el('h3', 'plugin-section-title', '安装 / 导入与校验'));
     const form = el('div', 'plugin-install-form');
     const engineField = el('label', 'plugin-field');
-    engineField.append(el('span', 'plugin-field-label', '目标引擎'));
+    engineField.append(el('span', 'plugin-field-label', '目标服务'));
     const select = el('select', 'soft-input plugin-engine-select');
-    select.style.fontSize = '16px';
     ENGINE_IDS.forEach((id) => {
       const option = el('option', '', engineLabel(id));
       option.value = id;
@@ -46339,7 +46699,6 @@ html.mc-paused .ux-undo-toast{animation:none}
     targetField.append(el('span', 'plugin-field-label', '插件目标'));
     const target = el('input', 'soft-input plugin-target-input');
     target.type = 'text';
-    target.style.fontSize = '16px';
     target.placeholder = TARGET_PLACEHOLDERS[installEngine];
     target.value = installTarget;
     target.addEventListener('input', () => { installTarget = target.value; });
@@ -46667,7 +47026,6 @@ html.mc-paused .ux-undo-toast{animation:none}
     const search = el('input', 'soft-input plugin-search');
     search.id = 'pluginSearch';
     search.type = 'search';
-    search.style.fontSize = '16px';
     search.placeholder = '搜索插件或组件';
     search.value = searchQuery;
     search.setAttribute('aria-label', '搜索插件');
@@ -47281,6 +47639,367 @@ function initMotionCraft() {
       }, 300));
     }, true);
   }
+  const customSelectSelector = 'select:not([multiple]):not([size]):not([data-native-select])';
+  const selectToTrigger = new WeakMap();
+  const triggerToSelect = new WeakMap();
+  const enhancedSelects = new Set();
+  let csPopover = null;
+  let csActiveSelect = null;
+  let csActiveTrigger = null;
+  let csActiveOptionIndex = -1;
+  let csCloseTimer = 0;
+  let csObserver = null;
+  let csScanScheduled = false;
+  let csInstalled = false;
+  function ensureSelectPopover() {
+    if (csPopover && csPopover.isConnected !== false) return csPopover;
+    const existing = document.getElementById ? document.getElementById('csPopover') : null;
+    if (existing) { csPopover = existing; return csPopover; }
+    if (!document.body) return null;
+    const pop = document.createElement('div');
+    pop.id = 'csPopover';
+    pop.className = 'cs-popover';
+    pop.setAttribute('role', 'listbox');
+    pop.hidden = true;
+    document.body.appendChild(pop);
+    csPopover = pop;
+    return pop;
+  }
+  function syncSelectTrigger(select) {
+    if (!select) return;
+    const trigger = selectToTrigger.get(select);
+    if (!trigger) return;
+    const options = select.options || [];
+    const selected = select.selectedIndex >= 0 && select.selectedIndex < options.length ? options[select.selectedIndex] : null;
+    const nextText = selected && selected.textContent != null ? String(selected.textContent).trim() : '';
+    const nextDisabled = Boolean(select.disabled);
+    const nextHidden = Boolean(select.hidden);
+    const label = trigger.querySelector ? trigger.querySelector('.cs-trigger-label') : null;
+    if (label && label.textContent !== nextText) {
+      label.textContent = nextText;
+      if (trigger.title !== nextText) trigger.title = nextText;
+    }
+    if (trigger.disabled !== nextDisabled) trigger.disabled = nextDisabled;
+    if (trigger.hidden !== nextHidden) trigger.hidden = nextHidden;
+    if (nextDisabled && csActiveSelect === select) closeCustomSelectPopover();
+  }
+  function enhanceSelect(select) {
+    if (!select || select.tagName !== 'SELECT' || select.hasAttribute('data-cs-ready') || selectToTrigger.has(select)) return null;
+    if (select.multiple || select.hasAttribute('size')) return null;
+    if (select.closest && select.closest('#csPopover')) return null;
+    if (!select.parentNode) return null;
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'cs-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    const label = document.createElement('span');
+    label.className = 'cs-trigger-label';
+    const arrow = document.createElement('span');
+    arrow.className = 'cs-trigger-arrow';
+    arrow.setAttribute('aria-hidden', 'true');
+    trigger.appendChild(label);
+    trigger.appendChild(arrow);
+    if (select.id) trigger.setAttribute('data-cs-for', select.id);
+    if (typeof select.before === 'function') select.before(trigger);
+    else select.parentNode.insertBefore(trigger, select);
+    select.classList.add('cs-native-select');
+    select.setAttribute('tabindex', '-1');
+    select.setAttribute('aria-hidden', 'true');
+    select.setAttribute('data-cs-ready', '1');
+    selectToTrigger.set(select, trigger);
+    triggerToSelect.set(trigger, select);
+    enhancedSelects.add(select);
+    syncSelectTrigger(select);
+    return trigger;
+  }
+  function scanCustomSelects(scope) {
+    if (destroyed) return;
+    const rootNode = scope && typeof scope.querySelectorAll === 'function' ? scope : document;
+    if (scope && scope.nodeType === 1 && scope.matches && scope.matches(customSelectSelector) && !scope.hasAttribute('data-cs-ready')) {
+      enhanceSelect(scope);
+    }
+    if (rootNode && typeof rootNode.querySelectorAll === 'function') {
+      let list = [];
+      try { list = Array.from(rootNode.querySelectorAll(customSelectSelector)); } catch (_) { list = []; }
+      for (const select of list) {
+        if (select && select.tagName === 'SELECT' && !select.hasAttribute('data-cs-ready')) enhanceSelect(select);
+      }
+    }
+    for (const select of Array.from(enhancedSelects)) {
+      if (!select || (!select.isConnected && select.parentNode == null)) {
+        const trigger = selectToTrigger.get(select);
+        if (trigger) triggerToSelect.delete(trigger);
+        selectToTrigger.delete(select);
+        enhancedSelects.delete(select);
+        continue;
+      }
+      syncSelectTrigger(select);
+    }
+  }
+  function syncCustomSelects(scope) {
+    if (destroyed) return;
+    ensureSelectPopover();
+    scanCustomSelects(scope || document);
+  }
+  function updateCustomActiveOption() {
+    if (!csPopover || typeof csPopover.querySelectorAll !== 'function') return;
+    const items = Array.from(csPopover.querySelectorAll('.cs-option'));
+    items.forEach((item, index) => {
+      const active = index === csActiveOptionIndex;
+      if (item.classList && item.classList.contains('is-active') !== active) item.classList.toggle('is-active', active);
+    });
+    const current = csActiveOptionIndex >= 0 ? items[csActiveOptionIndex] : null;
+    if (current && typeof current.scrollIntoView === 'function') {
+      try { current.scrollIntoView({ block: 'nearest' }); } catch (_) { /* 静默 */ }
+    }
+  }
+  function renderCustomOptions(select) {
+    const pop = ensureSelectPopover();
+    if (!pop) return;
+    while (pop.firstChild) pop.removeChild(pop.firstChild);
+    const options = Array.from(select.options || []);
+    options.forEach((opt, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'option');
+      btn.className = 'cs-option' + (opt.selected ? ' is-selected' : '');
+      btn.setAttribute('aria-selected', opt.selected ? 'true' : 'false');
+      btn.setAttribute('data-cs-index', String(index));
+      if (opt.disabled) btn.disabled = true;
+      const text = document.createElement('span');
+      text.className = 'cs-opt-text';
+      text.textContent = opt.textContent == null ? '' : String(opt.textContent).trim();
+      const check = document.createElement('span');
+      check.className = 'cs-opt-check';
+      check.setAttribute('aria-hidden', 'true');
+      check.textContent = '✓';
+      btn.appendChild(text);
+      btn.appendChild(check);
+      pop.appendChild(btn);
+    });
+    let initial = -1;
+    if (select.selectedIndex >= 0 && options[select.selectedIndex] && !options[select.selectedIndex].disabled) {
+      initial = select.selectedIndex;
+    }
+    if (initial < 0) {
+      for (let i = 0; i < options.length; i++) {
+        if (!options[i].disabled) { initial = i; break; }
+      }
+    }
+    csActiveOptionIndex = initial;
+    updateCustomActiveOption();
+  }
+  function positionCustomPopover(trigger) {
+    const pop = ensureSelectPopover();
+    if (!pop || !trigger || typeof trigger.getBoundingClientRect !== 'function') return;
+    const rect = trigger.getBoundingClientRect() || { left: 0, top: 0, bottom: 0, width: 0 };
+    const vw = Number(window.innerWidth) || 0;
+    const vh = Number(window.innerHeight) || 0;
+    const width = Math.min(Math.max(Number(rect.width) || 0, 148), Math.max(0, vw - 16));
+    const left = Math.max(8, Math.min(Number(rect.left) || 0, vw - width - 8));
+    pop.style.width = width + 'px';
+    pop.style.left = left + 'px';
+    const below = Math.max(0, vh - (Number(rect.bottom) || 0));
+    const above = Math.max(0, Number(rect.top) || 0);
+    const openUp = below < 190 && above > below;
+    if (openUp) {
+      pop.style.top = 'auto';
+      pop.style.bottom = (vh - (Number(rect.top) || 0) + 5) + 'px';
+      pop.style.transformOrigin = 'bottom center';
+      pop.style.maxHeight = Math.min(268, Math.max(80, above - 10)) + 'px';
+    } else {
+      pop.style.bottom = 'auto';
+      pop.style.top = ((Number(rect.bottom) || 0) + 5) + 'px';
+      pop.style.transformOrigin = 'top center';
+      pop.style.maxHeight = Math.min(268, Math.max(80, below - 10)) + 'px';
+    }
+  }
+  function closeCustomSelectPopover(immediate) {
+    const pop = csPopover;
+    const trigger = csActiveTrigger;
+    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    csActiveSelect = null;
+    csActiveTrigger = null;
+    csActiveOptionIndex = -1;
+    if (!pop || pop.hidden) return;
+    if (csCloseTimer) { clearLater(csCloseTimer); csCloseTimer = 0; }
+    if (immediate) {
+      pop.classList.remove('is-open', 'is-closing');
+      pop.hidden = true;
+      return;
+    }
+    pop.classList.remove('is-open');
+    if (!pop.classList.contains('is-closing')) pop.classList.add('is-closing');
+    const finish = () => {
+      csCloseTimer = 0;
+      if (csActiveSelect) return;
+      pop.classList.remove('is-closing');
+      pop.hidden = true;
+    };
+    if (shouldAnimate()) csCloseTimer = later(finish, 150);
+    else finish();
+  }
+  function openCustomSelectPopover(select, trigger) {
+    const pop = ensureSelectPopover();
+    if (!pop) return;
+    if (csCloseTimer) { clearLater(csCloseTimer); csCloseTimer = 0; }
+    if (csActiveTrigger && csActiveTrigger !== trigger) csActiveTrigger.setAttribute('aria-expanded', 'false');
+    pop.classList.remove('is-closing', 'is-open');
+    pop.hidden = false;
+    csActiveSelect = select;
+    csActiveTrigger = trigger;
+    trigger.setAttribute('aria-expanded', 'true');
+    renderCustomOptions(select);
+    positionCustomPopover(trigger);
+    void pop.offsetWidth;
+    nextFrame(() => {
+      if (csActiveSelect !== select || !csPopover || csPopover.hidden) return;
+      if (!csPopover.classList.contains('is-open')) csPopover.classList.add('is-open');
+    });
+  }
+  function toggleCustomSelect(select, trigger) {
+    if (csActiveSelect === select && csPopover && !csPopover.hidden) {
+      closeCustomSelectPopover();
+      return;
+    }
+    openCustomSelectPopover(select, trigger);
+  }
+  function chooseCustomOption(select, index) {
+    if (!select) return;
+    const opt = select.options ? select.options[index] : null;
+    if (!opt || opt.disabled) return;
+    const changed = select.selectedIndex !== index;
+    if (changed) {
+      select.selectedIndex = index;
+      select.value = opt.value;
+    }
+    syncSelectTrigger(select);
+    const trigger = selectToTrigger.get(select);
+    closeCustomSelectPopover();
+    if (changed) {
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (trigger && typeof trigger.focus === 'function') {
+      try { trigger.focus({ preventScroll: true }); } catch (_) { /* 静默 */ }
+    }
+  }
+  function moveCustomActive(delta) {
+    const pop = csPopover;
+    if (!pop || typeof pop.querySelectorAll !== 'function') return;
+    const items = Array.from(pop.querySelectorAll('.cs-option'));
+    if (!items.length) return;
+    let index = csActiveOptionIndex;
+    if (index < 0) index = delta > 0 ? -1 : 0;
+    for (let step = 0; step < items.length; step++) {
+      index = (index + delta + items.length) % items.length;
+      if (!items[index].disabled) { csActiveOptionIndex = index; updateCustomActiveOption(); return; }
+    }
+  }
+  function scheduleCustomSelectScan() {
+    if (destroyed || csScanScheduled) return;
+    csScanScheduled = true;
+    const run = () => {
+      csScanScheduled = false;
+      if (!destroyed) scanCustomSelects(document);
+    };
+    if (typeof queueMicrotask === 'function') queueMicrotask(run);
+    else later(run, 0);
+  }
+  function installCustomSelects() {
+    if (csInstalled || destroyed) return;
+    csInstalled = true;
+    ensureSelectPopover();
+    scanCustomSelects(document);
+    document.addEventListener('change', (event) => {
+      const target = event.target;
+      if (target && target.tagName === 'SELECT') syncSelectTrigger(target);
+    }, true);
+    document.addEventListener('input', (event) => {
+      const target = event.target;
+      if (target && target.tagName === 'SELECT') syncSelectTrigger(target);
+    }, true);
+    document.addEventListener('click', (event) => {
+      const target = event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const trigger = target.closest('.cs-trigger');
+      if (trigger && triggerToSelect.has(trigger)) {
+        const select = triggerToSelect.get(trigger);
+        if (trigger.disabled || !select || select.disabled) return;
+        event.preventDefault();
+        toggleCustomSelect(select, trigger);
+        return;
+      }
+      if (!csActiveSelect || !csPopover || csPopover.hidden) return;
+      const option = target.closest('.cs-option');
+      if (option && csPopover.contains(option)) {
+        event.preventDefault();
+        chooseCustomOption(csActiveSelect, Number(option.getAttribute('data-cs-index')));
+        return;
+      }
+      if (!csPopover.contains(target)) closeCustomSelectPopover();
+    }, true);
+    document.addEventListener('keydown', (event) => {
+      if (!csActiveSelect || !csPopover || csPopover.hidden) return;
+      const key = event.key;
+      if (key === 'ArrowDown') { event.preventDefault(); moveCustomActive(1); }
+      else if (key === 'ArrowUp') { event.preventDefault(); moveCustomActive(-1); }
+      else if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+        event.preventDefault();
+        if (csActiveOptionIndex >= 0) chooseCustomOption(csActiveSelect, csActiveOptionIndex);
+      } else if (key === 'Escape') {
+        event.preventDefault();
+        const trigger = csActiveTrigger;
+        closeCustomSelectPopover();
+        if (trigger && typeof trigger.focus === 'function') {
+          try { trigger.focus({ preventScroll: true }); } catch (_) { /* 静默 */ }
+        }
+      } else if (key === 'Tab') {
+        closeCustomSelectPopover();
+      }
+    }, true);
+    document.addEventListener('scroll', (event) => {
+      if (!csActiveSelect || !csPopover || csPopover.hidden) return;
+      if (event.target !== csPopover) closeCustomSelectPopover();
+    }, true);
+    window.addEventListener('resize', () => {
+      if (csActiveSelect) closeCustomSelectPopover();
+    }, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && csActiveSelect) closeCustomSelectPopover();
+    }, { passive: true });
+    if (typeof window.MutationObserver === 'function' && document.body) {
+      csObserver = new window.MutationObserver((records) => {
+        let needsScan = false;
+        for (const record of records) {
+          const target = record.target;
+          if (record.type === 'childList') {
+            if (target && target.id === 'csPopover') continue;
+            if (target && typeof target.closest === 'function' && target.closest('#csPopover,.cs-trigger')) continue;
+            if (target && target.tagName === 'SELECT') { needsScan = true; continue; }
+            const added = Array.from(record.addedNodes || []);
+            for (const node of added) {
+              if (!node || node.nodeType !== 1) continue;
+              if (node.classList && (node.classList.contains('cs-trigger') || node.classList.contains('cs-option'))) continue;
+              if (node.id === 'csPopover') continue;
+              if (node.tagName === 'SELECT' || node.tagName === 'OPTION' || node.tagName === 'OPTGROUP'
+                || (typeof node.querySelector === 'function' && node.querySelector('select'))) {
+                needsScan = true;
+                break;
+              }
+            }
+          } else if (record.type === 'attributes') {
+            if (target && target.tagName === 'SELECT' && selectToTrigger.has(target)) {
+              syncSelectTrigger(target);
+            }
+          }
+        }
+        if (needsScan) scheduleCustomSelectScan();
+      });
+      csObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'hidden'] });
+    }
+  }
   function shake(el) {
     if (!el?.classList || !shouldAnimate()) return;
     const old = shakeTimers.get(el);
@@ -47309,68 +48028,241 @@ function initMotionCraft() {
       spinTimers.delete(icon);
     }, kind === 'theme' ? 440 : 540));
   }
-  const tapSelector = 'button,a[href],summary,[role="button"],[role="tab"],[onclick],.soft-btn,.solid-btn,.ghost-icon-btn,.top-usage-btn,.thread-row,.side-thread,.thread-item,.session-item,.folder-head,.folder-row,.subagent-card,.multi-acct-toggle,.quota-card summary,.inbox-card,#inboxPanel [data-inbox-id],.bcard,[data-run]';
+  const tapControlSelector = 'button,a[href],[role="tab"],.soft-btn,.solid-btn,.ghost-icon-btn,.top-usage-btn,.multi-acct-toggle';
+  const tapSurfaceSelector = 'summary,[role="button"],[onclick],.thread-row,.side-thread,.thread-item,.session-item,.folder-head,.folder-row,.subagent-card,.quota-card summary,.inbox-card,#inboxPanel [data-inbox-id],.bcard,[data-run]';
+  const tapSelector = tapControlSelector + ',' + tapSurfaceSelector;
+  const tapSurfaceOwnSelector = 'summary,[role="button"],.thread-row,.side-thread,.thread-item,.session-item,.folder-head,.folder-row,.subagent-card,.quota-card summary,.inbox-card,#inboxPanel [data-inbox-id],.bcard,[data-run]';
+  const tapFormFieldSelector = 'input,textarea,select,option,label,[contenteditable="true"]';
+  const tapFixedBarSelector = '.composer-stage,.composer-island,.composer-input-shell,.composer-actions,.composer-running-row,.floating-header,.topbar,.mon-topbar,.side-foot,.side-dock,[data-tap-immediate]';
+  const TAP_INTENT_MS = 65;
+  const TAP_MOVE_LIMIT = 8;
+  const TAP_QUICK_FLASH_MS = 75;
+  const TAP_RELEASE_MS = 45;
+  const TAP_SURFACE_MAX_W = 260;
+  const TAP_SURFACE_MAX_H = 120;
+  const TAP_COMPACT_MAX = 44;
   const activeTaps = new Map();
   const tapTimers = new WeakMap();
+  const tapLit = new Set();
   function installTapFeedbackStyle() {
     if (document.getElementById('mcTapFeedbackStyle')) return;
     const style = document.createElement('style');
     style.id = 'mcTapFeedbackStyle';
     style.textContent = `
 .usage-refresh-btn.is-busy::before{content:"";display:inline-block;width:1em;height:1em;margin-inline-end:.34em;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.12em;animation:mc-feedback-spin .7s linear infinite}
-.mc-tap-active{transform:scale(.955)!important;filter:brightness(.94) saturate(1.04)!important;background-color:color-mix(in srgb,var(--accent) 12%,var(--surface-soft,transparent))!important;border-color:color-mix(in srgb,var(--accent) 44%,var(--line))!important;transition:transform 90ms ease-out,filter 90ms ease-out,background-color 90ms ease-out,border-color 90ms ease-out!important;will-change:transform,filter}
+.mc-tap-control{transform:scale(.97)!important;background-color:color-mix(in srgb,var(--ink) 6%,var(--surface-soft,transparent))!important;transition:transform 80ms ease-out,background-color 80ms ease-out!important}
+.mc-tap-control.mc-tap-compact{transform:scale(.96)!important}
+.mc-tap-surface{transform:none!important;filter:none!important;background-color:color-mix(in srgb,var(--accent) 7%,var(--surface-soft,transparent))!important;border-color:color-mix(in srgb,var(--accent) 20%,var(--line,transparent))!important;transition:background-color 80ms ease-out,border-color 80ms ease-out!important}
 .mc-feedback-spin{display:inline-block;width:1em;height:1em;margin-inline-end:.34em;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.12em;animation:mc-feedback-spin .7s linear infinite}
 @keyframes mc-feedback-spin{to{transform:rotate(360deg)}}
 .is-feedback-ok{color:var(--ok,#16803a)!important;border-color:color-mix(in srgb,var(--ok,#16803a) 46%,var(--line))!important;background-color:color-mix(in srgb,var(--ok,#16803a) 10%,var(--surface-soft,transparent))!important}
 .is-feedback-error{color:var(--danger,#c33)!important;border-color:color-mix(in srgb,var(--danger,#c33) 46%,var(--line))!important}
 .mc-feedback-swap{opacity:0;transition:opacity 110ms ease}
 #subagentBody.mc-subagent-loading::before{content:"正在刷新执行详情…";position:sticky;top:0;z-index:2;display:block;margin:0 0 8px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface-soft,var(--panel));color:var(--ink-3);font-size:12px;pointer-events:none}
-@media(prefers-reduced-motion:reduce){.mc-tap-active{transform:none!important;filter:none!important;background-color:color-mix(in srgb,var(--accent) 16%,var(--surface-soft,transparent))!important;border-color:var(--accent)!important;transition:none!important}.mc-feedback-spin{animation-duration:1.4s}.mc-feedback-swap{transition:none}}
+@media(prefers-reduced-motion:reduce){.mc-tap-control,.mc-tap-control.mc-tap-compact,.mc-tap-surface{transform:none!important;filter:none!important;transition:none!important;background-color:color-mix(in srgb,var(--accent) 8%,var(--surface-soft,transparent))!important;border-color:color-mix(in srgb,var(--accent) 18%,var(--line,transparent))!important}.mc-feedback-spin{animation-duration:1.4s}.mc-feedback-swap{transition:none}}
 `;
     (document.head || root).appendChild(style);
   }
+  function clearTapTimer(el) {
+    const old = tapTimers.get(el);
+    if (!old) return;
+    clearLater(old);
+    tapTimers.delete(el);
+  }
+  function removeTapClasses(el) {
+    if (!el?.classList) return;
+    el.classList.remove('mc-tap-control', 'mc-tap-compact', 'mc-tap-surface');
+    tapLit.delete(el);
+  }
+  function addTapClasses(el, kind, compact) {
+    if (!el?.classList) return;
+    clearTapTimer(el);
+    el.classList.remove('mc-tap-control', 'mc-tap-compact', 'mc-tap-surface');
+    if (kind === 'surface') {
+      el.classList.add('mc-tap-surface');
+    } else {
+      el.classList.add('mc-tap-control');
+      if (compact) el.classList.add('mc-tap-compact');
+    }
+    tapLit.add(el);
+  }
+  function scheduleTapRelease(el, delay) {
+    if (!el?.classList) return;
+    clearTapTimer(el);
+    const timer = later(() => {
+      tapTimers.delete(el);
+      removeTapClasses(el);
+    }, delay);
+    tapTimers.set(el, timer);
+  }
+  function clearTapState(state) {
+    if (!state) return;
+    if (state.intentTimer) { clearLater(state.intentTimer); state.intentTimer = 0; }
+    state.cancelled = true;
+    if (state.pointerId != null && activeTaps.get(state.pointerId) === state) activeTaps.delete(state.pointerId);
+    if (state.el) {
+      clearTapTimer(state.el);
+      removeTapClasses(state.el);
+    }
+  }
   function tapTarget(target) {
-    const el = target && target.closest ? target.closest(tapSelector) : null;
+    if (!target || typeof target.closest !== 'function') return null;
+    const field = target.closest(tapFormFieldSelector);
+    if (field && !target.closest('button,input[type="button"],input[type="submit"],input[type="reset"],a[href],[role="tab"]')) return null;
+    const el = target.closest(tapSelector);
     if (!el || el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.closest?.('[hidden]')) return null;
     return el;
   }
-  function releaseTap(event, immediate = false) {
-    const el = activeTaps.get(event.pointerId);
-    if (!el) return;
-    activeTaps.delete(event.pointerId);
-    const remove = () => {
-      el.classList.remove('mc-tap-active');
-      if (tapTimers.get(el) === timer) tapTimers.delete(el);
-    };
-    const old = tapTimers.get(el);
-    if (old) clearLater(old);
-    const timer = immediate ? null : later(remove, 110);
-    if (timer) tapTimers.set(el, timer);
-    else remove();
+  function tapStyleOf(el) {
+    if (!el || typeof window.getComputedStyle !== 'function') return null;
+    try { return window.getComputedStyle(el); } catch (_) { return null; }
+  }
+  function classifyTap(el) {
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const width = rect ? Number(rect.width) || 0 : 0;
+    const height = rect ? Number(rect.height) || 0 : 0;
+    if (width > TAP_SURFACE_MAX_W || height > TAP_SURFACE_MAX_H) return { kind: 'surface', compact: false };
+    const isControl = el.matches?.(tapControlSelector) === true;
+    const isSurface = el.matches?.(tapSurfaceSelector) === true;
+    if (isSurface) {
+      const explicitSurface = el.matches?.(tapSurfaceOwnSelector) === true;
+      if (!isControl || explicitSurface) return { kind: 'surface', compact: false };
+    }
+    const kind = isControl ? 'control' : 'surface';
+    const compact = kind === 'control' && width > 0 && height > 0 && width <= TAP_COMPACT_MAX && height <= TAP_COMPACT_MAX;
+    return { kind, compact };
+  }
+  function isTapScrollContainer(node, style) {
+    if (!node) return false;
+    const oy = style ? String(style.overflowY || '') : '';
+    const ox = style ? String(style.overflowX || '') : '';
+    const scrollY = Number(node.scrollHeight) > Number(node.clientHeight) + 1;
+    const scrollX = Number(node.scrollWidth) > Number(node.clientWidth) + 1;
+    return (/(auto|scroll|overlay)/.test(oy) && scrollY) || (/(auto|scroll|overlay)/.test(ox) && scrollX);
+  }
+  function isTapFixedBar(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    let node = el;
+    const viewport = Number(window.innerHeight) || 0;
+    while (node && node.nodeType === 1) {
+      const style = tapStyleOf(node);
+      if (isTapScrollContainer(node, style)) return false;
+      if (node.matches?.(tapFixedBarSelector)) return true;
+      const position = style && style.position;
+      if (position === 'fixed' || position === 'sticky') {
+        const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+        const nearTop = rect ? Number(rect.top) <= 16 : false;
+        const nearBottom = rect && viewport ? Number(rect.bottom) >= viewport - 16 : false;
+        const barLike = /(topbar|top-bar|header|footer|bottom|composer|dock|toolbar|nav|actions)/i.test(String(node.className || ''));
+        if (barLike || nearTop || nearBottom) return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+  function isTapScrollable(el) {
+    let node = el && el.parentElement;
+    while (node && node.nodeType === 1 && node !== document.body && node !== document.documentElement) {
+      if (isTapScrollContainer(node, tapStyleOf(node))) return true;
+      node = node.parentElement;
+    }
+    const docEl = document.documentElement;
+    const body = document.body;
+    const viewport = Number(window.innerHeight) || 0;
+    if (docEl && Number(docEl.scrollHeight) > Math.max(Number(docEl.clientHeight) || 0, viewport) + 1) return true;
+    if (body && Number(body.scrollHeight) > Math.max(Number(body.clientHeight) || 0, viewport) + 1) return true;
+    return false;
   }
   function installTapFeedback() {
     installTapFeedbackStyle();
     if (!document.addEventListener || typeof window.PointerEvent === 'undefined') return;
     document.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || event.isPrimary === false) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      if (event.isPrimary === false) return;
       const el = tapTarget(event.target);
       if (!el) return;
-      releaseTap(event, true);
-      const old = tapTimers.get(el);
-      if (old) clearLater(old);
-      el.classList.add('mc-tap-active');
-      activeTaps.set(event.pointerId, el);
+      const previous = activeTaps.get(event.pointerId);
+      if (previous) clearTapState(previous);
+      const info = classifyTap(el);
+      const pointerType = event.pointerType || 'mouse';
+      const isTouchLike = pointerType === 'touch' || pointerType === 'pen';
+      const delayed = isTouchLike && (info.kind === 'surface' || !isTapFixedBar(el));
+      const state = {
+        pointerId: event.pointerId,
+        el,
+        kind: info.kind,
+        compact: info.compact,
+        delayed,
+        active: false,
+        cancelled: false,
+        startX: Number(event.clientX) || 0,
+        startY: Number(event.clientY) || 0,
+        intentTimer: 0,
+      };
+      activeTaps.set(event.pointerId, state);
+      clearTapTimer(el);
+      if (!delayed) {
+        state.active = true;
+        addTapClasses(el, info.kind, info.compact);
+        return;
+      }
+      state.intentTimer = later(() => {
+        state.intentTimer = 0;
+        if (state.cancelled || activeTaps.get(state.pointerId) !== state) return;
+        state.active = true;
+        addTapClasses(state.el, state.kind, state.compact);
+      }, TAP_INTENT_MS);
     }, { passive: true, capture: true });
-    document.addEventListener('pointerup', (event) => releaseTap(event), { passive: true, capture: true });
-    document.addEventListener('pointercancel', (event) => releaseTap(event, true), { passive: true, capture: true });
-    document.addEventListener('lostpointercapture', (event) => releaseTap(event), { passive: true, capture: true });
+    document.addEventListener('pointermove', (event) => {
+      const state = activeTaps.get(event.pointerId);
+      if (!state || !state.delayed) return;
+      const dx = (Number(event.clientX) || 0) - state.startX;
+      const dy = (Number(event.clientY) || 0) - state.startY;
+      if (dx * dx + dy * dy > TAP_MOVE_LIMIT * TAP_MOVE_LIMIT) clearTapState(state);
+    }, { passive: true, capture: true });
+    document.addEventListener('pointerup', (event) => {
+      const state = activeTaps.get(event.pointerId);
+      if (!state) return;
+      if (activeTaps.get(event.pointerId) === state) activeTaps.delete(event.pointerId);
+      if (state.intentTimer) { clearLater(state.intentTimer); state.intentTimer = 0; }
+      if (state.cancelled) return;
+      const dx = (Number(event.clientX) || 0) - state.startX;
+      const dy = (Number(event.clientY) || 0) - state.startY;
+      const moved = dx * dx + dy * dy > TAP_MOVE_LIMIT * TAP_MOVE_LIMIT;
+      if (state.delayed && !state.active) {
+        if (moved) { clearTapState(state); return; }
+        addTapClasses(state.el, state.kind, state.compact);
+        scheduleTapRelease(state.el, TAP_QUICK_FLASH_MS);
+        return;
+      }
+      if (moved && !state.active) { clearTapState(state); return; }
+      scheduleTapRelease(state.el, TAP_RELEASE_MS);
+    }, { passive: true, capture: true });
+    const cancelEvent = (event) => {
+      const state = activeTaps.get(event.pointerId);
+      if (state) clearTapState(state);
+    };
+    document.addEventListener('pointercancel', cancelEvent, { passive: true, capture: true });
+    document.addEventListener('lostpointercapture', cancelEvent, { passive: true, capture: true });
     document.addEventListener('pointerleave', (event) => {
-      const el = tapTarget(event.target);
-      if (!el || (event.relatedTarget && el.contains(event.relatedTarget))) return;
-      releaseTap(event);
+      const state = activeTaps.get(event.pointerId);
+      if (!state || state.delayed) return;
+      if (event.relatedTarget && state.el.contains && state.el.contains(event.relatedTarget)) return;
+      if (activeTaps.get(event.pointerId) === state) activeTaps.delete(event.pointerId);
+      if (state.intentTimer) { clearLater(state.intentTimer); state.intentTimer = 0; }
+      scheduleTapRelease(state.el, TAP_RELEASE_MS);
+    }, { passive: true, capture: true });
+    document.addEventListener('scroll', () => {
+      for (const state of Array.from(activeTaps.values())) {
+        if (state.delayed) clearTapState(state);
+      }
     }, { passive: true, capture: true });
     const releaseAll = () => {
-      for (const pointerId of Array.from(activeTaps.keys())) releaseTap({ pointerId }, true);
+      for (const state of Array.from(activeTaps.values())) clearTapState(state);
+      for (const el of Array.from(tapLit)) {
+        clearTapTimer(el);
+        removeTapClasses(el);
+      }
     };
     window.addEventListener('blur', releaseAll, { passive: true });
     document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); }, { passive: true });
@@ -47654,7 +48546,14 @@ function initMotionCraft() {
       numberFrames.delete(el);
       activeNumbers.delete(el);
     }
-    for (const id of Array.from(activeTaps.keys())) releaseTap({ pointerId: id }, true);
+    for (const id of Array.from(activeTaps.keys())) {
+      const state = activeTaps.get(id);
+      if (state) clearTapState(state);
+    }
+    for (const el of Array.from(tapLit)) {
+      clearTapTimer(el);
+      removeTapClasses(el);
+    }
     for (const el of document.querySelectorAll('.mc-chip-pop')) {
       const cleanup = chipPopCleanups.get(el);
       if (cleanup) cleanup();
@@ -47664,8 +48563,8 @@ function initMotionCraft() {
     if (syncRaf) { cancelFrame(syncRaf); syncRaf = 0; }
     if (syncTimer) { window.clearTimeout(syncTimer); syncTimer = 0; }
     for (const state of Array.from(flipStates)) cleanupFlip(state);
-    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok,.mc-copy-done,.mc-copy-flash,.mc-shake,.mc-theme-spin,.mc-spin-once,.mc-pane-in,.mc-backdrop-in,.mc-overlay-in,.mc-fold-open,.mc-tap-active')) {
-      el.classList.remove('mc-code-copied', 'mc-copy-ok', 'mc-copy-done', 'mc-copy-flash', 'mc-shake', 'mc-theme-spin', 'mc-spin-once', 'mc-pane-in', 'mc-backdrop-in', 'mc-overlay-in', 'mc-fold-open', 'mc-tap-active');
+    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok,.mc-copy-done,.mc-copy-flash,.mc-shake,.mc-theme-spin,.mc-spin-once,.mc-pane-in,.mc-backdrop-in,.mc-overlay-in,.mc-fold-open,.mc-tap-control,.mc-tap-compact,.mc-tap-surface')) {
+      el.classList.remove('mc-code-copied', 'mc-copy-ok', 'mc-copy-done', 'mc-copy-flash', 'mc-shake', 'mc-theme-spin', 'mc-spin-once', 'mc-pane-in', 'mc-backdrop-in', 'mc-overlay-in', 'mc-fold-open', 'mc-tap-control', 'mc-tap-compact', 'mc-tap-surface');
     }
     root.classList.add('mc-paused');
     paintSliders(true);
@@ -47753,10 +48652,11 @@ function initMotionCraft() {
     installCopyFeedback();
     installTapFeedback();
     installDetails();
+    installCustomSelects();
     window.TailMotion = {
       animateNumber, syncSliders, flashCopied, pulseCheck, markCopySuccess,
       shake, captureFlip, playFlip, spinIcon, onSheetStateChange,
-      isReducedMotion, __motionCraftReady: true,
+      syncCustomSelects, isReducedMotion, __motionCraftReady: true,
     };
     if (document.hidden || isReducedMotion()) finishAnimations();
     scheduleDeferredMotionBoot();
@@ -47810,7 +48710,7 @@ function initMotionCraft() {
       '.tailai-annot-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid var(--border,#d8dde6)}',
       '.tailai-annot-title{font-size:13px;font-weight:600;margin-right:4px}',
       '.tailai-annot-btn{font-size:12px;padding:4px 10px;border-radius:6px;border:1px solid var(--border,#d8dde6);background:transparent;color:var(--ink,#1f2328);cursor:pointer;transition:opacity .15s ease}',
-      '.tailai-annot-btn:hover{border-color:var(--accent,#4c7dff);color:var(--accent,#4c7dff)}',
+      '@media (hover: hover) and (pointer: fine){.tailai-annot-btn:hover{border-color:var(--accent,#4c7dff);color:var(--accent,#4c7dff)}}',
       '.tailai-annot-btn.tailai-on{background:var(--accent,#4c7dff);border-color:var(--accent,#4c7dff);color:#fff}',
       '.tailai-annot-swatch{width:18px;height:18px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0;transition:transform .15s ease}',
       '.tailai-annot-swatch.tailai-on{border-color:var(--ink,#1f2328);transform:scale(1.15)}',
@@ -47820,7 +48720,7 @@ function initMotionCraft() {
       '#' + POP_ID + '{position:fixed;z-index:99991;width:300px;max-height:60vh;overflow:auto;background:var(--surface,#fff);color:var(--ink,#1f2328);border:1px solid var(--border,#d8dde6);border-radius:8px;box-shadow:0 12px 32px rgba(0,0,0,.24);padding:6px;opacity:0;transform:scale(.97) translateY(-4px);transform-origin:top right;transition:opacity .16s ease,transform .16s ease}',
       '#' + POP_ID + '.tailai-open{opacity:1;transform:none}',
       '.tailai-stash-item{padding:6px 8px;border-radius:6px;transition:background-color .15s ease}',
-      '.tailai-stash-item:hover{background:var(--bg,#f4f5f7)}',
+      '@media (hover: hover) and (pointer: fine){.tailai-stash-item:hover{background:var(--bg,#f4f5f7)}}',
       '.tailai-stash-meta{font-size:11px;opacity:.65}',
       '.tailai-stash-text{font-size:12px;margin:3px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.tailai-stash-ops{display:flex;gap:6px}',
@@ -47831,7 +48731,7 @@ function initMotionCraft() {
       '.tailai-stash-bar.is-inline-icons{display:flex;align-items:center;gap:2px;flex:none;margin-top:2px;padding:2px;border-radius:8px}',
       '.tailai-stash-bar.is-inline-icons[hidden]{display:none}',
       '.tailai-stash-icon-btn{position:relative;display:flex;align-items:center;justify-content:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;color:var(--ink-3,var(--ink,#1f2328));cursor:pointer;opacity:.6;transition:opacity .15s ease,transform .15s ease,background-color .15s ease}',
-      '.tailai-stash-icon-btn:hover{opacity:1;background:var(--hover,var(--bg,#f4f5f7))}',
+      '@media (hover: hover) and (pointer: fine){.tailai-stash-icon-btn:hover{opacity:1;background:var(--hover,var(--bg,#f4f5f7))}}',
       '.tailai-stash-icon-btn:active{transform:scale(.94)}',
       '.tailai-stash-icon-btn[hidden]{display:none}',
       '.tailai-stash-icon-btn svg{display:block}',
@@ -49370,7 +50270,9 @@ function initMotionCraft() {
 #sheetBody .ext-repo-section{margin:14px 0;padding-top:12px;border-top:1px solid var(--line)}
 #sheetBody .ext-mcp-market{display:grid;gap:10px;min-width:0}
 #sheetBody .ext-mcp-market .ext-market-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}
-#sheetBody .ext-market-card :is(input,textarea,select),#sheetBody .ext-repo-import-bar :is(input,textarea,select),#sheetBody .ext-hub-tabs input{font-size:16px !important}
+#sheetBody .ext-market-card :is(input,textarea,select),#sheetBody .ext-repo-import-bar :is(input,textarea,select),#sheetBody .ext-hub-tabs input{font-size:13px}
+@media (pointer:coarse){:root:not(.is-apple-touch) #sheetBody :is(.ext-market-card,.ext-repo-import-bar,.ext-hub-tabs) :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:13.5px}}
+:root.is-apple-touch #sheetBody :is(.ext-market-card,.ext-repo-import-bar,.ext-hub-tabs) :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:16px !important}
 @media(max-width:560px){#sheetBody .ext-install-fields{grid-template-columns:minmax(0,1fr)}#sheetBody .ext-hub-tabs button{padding-inline:11px}}
 `);
     style.id = 'extensionsHubStyles';
@@ -49434,7 +50336,6 @@ function initMotionCraft() {
       clearTimeout(timer);
       onChange(input.value.trim());
     });
-    input.style.fontSize = '16px';
   }
   function renderMarkdownBlock(markdown) {
     const block = el('div', 'ext-markdown');
@@ -49481,7 +50382,6 @@ function initMotionCraft() {
         checkbox.className = 'ext-install-target';
         checkbox.value = target.id;
         checkbox.checked = chosen.has(target.id);
-        checkbox.style.fontSize = '16px';
         label.append(checkbox, ' ' + (target.label || target.id));
         wrapper.appendChild(label);
       });
@@ -49535,7 +50435,6 @@ function initMotionCraft() {
     const repoInput = el('input', 'soft-input');
     repoInput.type = 'text';
     repoInput.placeholder = '输入 GitHub 仓库路径或链接';
-    repoInput.style.fontSize = '16px';
     const scanBtn = btn('扫描仓库', 'soft-btn', () => void scanRepo());
     const clearRepoBtn = btn('清空扫描结果', 'soft-btn', () => {
       ui.repo = null; ui.repoItems = []; repoSection.hidden = true; repoInput.value = '';
@@ -49644,13 +50543,11 @@ function initMotionCraft() {
       const slugInput = el('input', 'soft-input');
       slugInput.value = item.installed_slug || item.slug || slugify(item.name) || ('skill-' + Date.now().toString(36));
       slugInput.placeholder = '自定义安装标识';
-      slugInput.style.fontSize = '16px';
       slugLabel.appendChild(slugInput);
       const overwriteLabel = el('label');
       const overwrite = el('input');
       overwrite.type = 'checkbox';
       overwrite.checked = Boolean(item.installed);
-      overwrite.style.fontSize = '16px';
       overwriteLabel.append(overwrite, ' 覆盖更新');
       fields.append(slugLabel, overwriteLabel);
       holder.appendChild(fields);
@@ -50076,7 +50973,7 @@ function initInteractiveQuestions() {
 .iq-dock-actions{display:flex;align-items:center;gap:8px;min-width:0;flex:0 0 auto}
 .iq-dock-hint{flex:none;color:var(--ink-3,#7b8494);font-size:11px;white-space:nowrap}
 .iq-collapse-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:36px;max-width:100%;padding:5px 10px;border:1px solid var(--line,#e5e7eb);border-radius:8px;background:var(--surface-soft,#f3f5f9);color:var(--ink-2,#455166);font-family:inherit;font-size:12px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-collapse-btn:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}
+@media (hover: hover) and (pointer: fine){.iq-collapse-btn:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}}
 /* 收起态只保留一行头部，摘要单行省略，点击整条即可展开。 */
 .iq-dock.is-collapsed{margin-bottom:8px;padding:6px 10px}
 .iq-dock.is-collapsed .iq-dock-head{min-height:36px;margin-bottom:0;cursor:pointer;animation:iq-dock-collapse-in 140ms ease-out}
@@ -50086,7 +50983,7 @@ function initInteractiveQuestions() {
 .iq-stepper{display:flex;gap:6px;max-width:100%;margin:0 0 10px;padding:2px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none}
 .iq-stepper::-webkit-scrollbar{display:none}
 .iq-step{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;min-width:40px;min-height:40px;padding:0 10px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-family:inherit;font-size:12px;font-weight:600;line-height:1;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-step:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));color:var(--ink,#172033)}
+@media (hover: hover) and (pointer: fine){.iq-step:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));color:var(--ink,#172033)}}
 .iq-step.is-answered{border-color:color-mix(in srgb,var(--ok,#13966b) 34%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--ok,#13966b) 8%,var(--surface,#fff));color:var(--ok,#13966b)}
 .iq-step.is-current{border-color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1));color:var(--accent,#4f63eb)}
 .iq-step:disabled{cursor:default;opacity:.6}
@@ -50103,7 +51000,7 @@ function initInteractiveQuestions() {
 .iq-required{flex:none;margin-top:1px;padding:2px 5px;border-radius:5px;background:color-mix(in srgb,var(--warn,#d48216) 9%,var(--surface,#fff));color:var(--warn,#d48216);font-size:10px;line-height:1.4}
 .iq-options{display:grid;gap:8px;min-width:0;margin:0;padding:0;border:0}
 .iq-option{display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:start;gap:10px;width:100%;min-width:0;min-height:44px;margin:0;padding:10px 12px;border:1px solid var(--line,#e5e7eb);border-radius:11px;background:var(--surface,#fff);color:var(--ink,#172033);font:inherit;text-align:left;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-option:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface-soft,#f3f5f9)}
+@media (hover: hover) and (pointer: fine){.iq-option:hover{border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface-soft,#f3f5f9)}}
 .iq-option.is-selected{border-color:var(--accent,#4f63eb);background:var(--accent-soft,rgba(79,99,235,.1))}
 .iq-option-index{padding-top:1px;color:var(--ink-3,#7b8494);font:600 11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}
 .iq-option-indicator{position:relative;width:16px;height:16px;margin-top:1px;border:1.5px solid var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff)}
@@ -50120,7 +51017,7 @@ function initInteractiveQuestions() {
 .iq-other-row{min-width:0;margin-top:12px}
 .iq-other-label{display:flex;align-items:center;gap:6px;margin-bottom:6px;color:var(--ink-2,#455166);font-size:11px;font-weight:600}
 .iq-optional{color:var(--ink-3,#7b8494);font-weight:400}
-.iq-editor{display:block;width:100%;min-width:0;min-height:42px;margin:0;padding:10px 12px;border:1px solid var(--line,#e5e7eb);border-radius:10px;outline:0;background:var(--surface-soft,#f3f5f9);color:var(--ink,#172033);font:inherit;font-size:14px;line-height:1.5;transition:border-color .15s ease,box-shadow .15s ease}
+.iq-editor{display:block;width:100%;min-width:0;min-height:42px;margin:0;padding:10px 12px;border:1px solid var(--line,#e5e7eb);border-radius:10px;outline:0;background:var(--surface-soft,#f3f5f9);color:var(--ink,#172033);font:inherit;font-size:13px;line-height:1.5;transition:border-color .15s ease,box-shadow .15s ease}
 .iq-editor::placeholder{color:var(--ink-3,#7b8494);opacity:1}
 .iq-editor:focus{border-color:var(--accent,#4f63eb);box-shadow:0 0 0 3px var(--accent-soft,rgba(79,99,235,.1))}
 textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
@@ -50130,10 +51027,10 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .iq-footer-nav,.iq-footer-actions{display:flex;align-items:center;gap:8px;min-width:0}
 .iq-progress{flex:none;color:var(--ink-3,#7b8494);font-size:11px;line-height:1.4;white-space:nowrap}
 .iq-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;max-width:100%;padding:8px 12px;border:1px solid var(--line,#e5e7eb);border-radius:9px;background:var(--surface-soft,#f3f5f9);color:var(--ink-2,#455166);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
-.iq-btn:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}
+@media (hover: hover) and (pointer: fine){.iq-btn:hover:not(:disabled){border-color:var(--line-strong,rgba(15,23,42,.14));background:var(--surface,#fff);color:var(--ink,#172033)}}
 .iq-btn:disabled{cursor:not-allowed;opacity:.55}
 .iq-btn-primary{border-color:var(--accent,#4f63eb);background:var(--accent,#4f63eb);color:var(--surface,#fff)}
-.iq-btn-primary:hover:not(:disabled){border-color:var(--accent,#4f63eb);background:var(--accent,#4f63eb);color:var(--surface,#fff);filter:brightness(.97)}
+@media (hover: hover) and (pointer: fine){.iq-btn-primary:hover:not(:disabled){border-color:var(--accent,#4f63eb);background:var(--accent,#4f63eb);color:var(--surface,#fff);filter:brightness(.97)}}
 .iq-btn-skip{padding-right:10px;padding-left:10px;background:transparent;color:var(--ink-3,#7b8494)}
 .iq-spinner{display:none;width:13px;height:13px;flex:0 0 13px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:iq-spin .72s linear infinite}
 .iq-btn.is-loading .iq-spinner{display:inline-block}
@@ -50144,7 +51041,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .iq-subagent-origin[hidden]{display:none!important}
 .iq-subagent-origin>span{min-width:0;overflow-wrap:anywhere}
 .iq-subagent-jump{flex:none;display:inline-flex;align-items:center;min-height:26px;padding:3px 9px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 32%,var(--line,#e5e7eb));border-radius:7px;background:transparent;color:var(--accent,#4f63eb);font-family:inherit;font-size:11px;font-weight:600;line-height:1.2;cursor:pointer;transition:background-color .15s ease,color .15s ease}
-.iq-subagent-jump:hover:not(:disabled){background:color-mix(in srgb,var(--accent,#4f63eb) 10%,transparent)}
+@media (hover: hover) and (pointer: fine){.iq-subagent-jump:hover:not(:disabled){background:color-mix(in srgb,var(--accent,#4f63eb) 10%,transparent)}}
 .iq-subagent-jump:disabled{cursor:not-allowed;opacity:.55}
 /* 侧栏多引擎重叠图标栈：纯 transform/opacity 层叠，静态呈现、不做模糊与动画；颜色沿用主题变量，明暗主题自动适配。 */
 .engine-icon-stack{display:inline-flex;align-items:center;position:relative;width:15px;height:15px;flex:none;vertical-align:middle}
@@ -50154,7 +51051,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .engine-stack-item:last-child{transform:none}
 /* 暂搁徽标：柔和灰底胶囊，点击一键取消暂搁。 */
 .snooze-pill{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 7px;border:1px solid var(--line,#e5e7eb);border-radius:999px;background:var(--surface-soft,#f3f5f9);color:var(--ink-3,#7b8494);font-size:10.5px;font-weight:600;line-height:1.2;white-space:nowrap;vertical-align:middle;cursor:pointer;transition:background-color .15s ease,color .15s ease}
-.snooze-pill:hover{color:var(--ink-2,#455166);border-color:var(--line-strong,rgba(15,23,42,.14))}
+@media (hover: hover) and (pointer: fine){.snooze-pill:hover{color:var(--ink-2,#455166);border-color:var(--line-strong,rgba(15,23,42,.14))}}
 /* 折叠文件夹下保留的当前活跃会话行：仅非选中行使用轻提示，绝不覆盖 static/app.css 的 is-active 主色样式。 */
 .thread-row.is-collapsed-active:not(.is-active){box-shadow:0 0 0 1px color-mix(in srgb,var(--accent,#4f63eb) 20%,var(--line,#e5e7eb));background:color-mix(in srgb,var(--accent,#4f63eb) 5%,var(--surface,#fff))}
 /* 暂搁中的会话行保持副信息可见，让取消暂搁入口始终可达。 */
@@ -50176,7 +51073,7 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
   .iq-option{gap:8px;padding:10px;min-height:44px}
   .iq-option-text{font-size:13.5px}
   .iq-other-row{margin-top:10px}
-  .iq-other-row input,.iq-other-row textarea,.iq-editor{font-size:16px;min-height:44px}
+  .iq-other-row input,.iq-other-row textarea,.iq-editor{font-size:13px;min-height:44px}
   textarea.iq-editor{min-height:80px}
   .iq-footer{align-items:stretch;flex-direction:column;gap:9px;margin-top:10px;padding-top:10px}
   .iq-footer-nav{width:100%;justify-content:space-between}
@@ -50242,12 +51139,15 @@ textarea.iq-editor{min-height:76px;max-height:180px;resize:vertical}
 .iq-locator-label{flex:none;color:var(--ink-2,#455166)}
 .iq-locator-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-3,#7b8494);font-weight:400}
 .iq-locator-btn{flex:none;display:inline-flex;align-items:center;gap:4px;min-height:30px;padding:4px 10px;border:1px solid color-mix(in srgb,var(--accent,#4f63eb) 32%,var(--line,#e5e7eb));border-radius:999px;background:color-mix(in srgb,var(--accent,#4f63eb) 8%,var(--surface,#fff));color:var(--accent,#4f63eb);font-family:inherit;font-size:11.5px;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color .15s ease,color .15s ease,transform .15s ease}
-.iq-locator-btn:hover{background:color-mix(in srgb,var(--accent,#4f63eb) 14%,var(--surface,#fff))}
+@media (hover: hover) and (pointer: fine){.iq-locator-btn:hover{background:color-mix(in srgb,var(--accent,#4f63eb) 14%,var(--surface,#fff))}}
 .iq-locator-btn:focus-visible{outline:2px solid var(--accent,#4f63eb);outline-offset:2px}
-@media (max-width:760px){.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-hint{display:none}.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-editor{font-size:16px;min-height:38px;padding:7px 10px}.inline-question-card .iq-footer{flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:7px}.inline-question-card .iq-footer-nav{flex:1 1 100%;justify-content:space-between}.inline-question-card .iq-footer-actions{flex:1 1 100%;justify-content:space-between;min-width:0}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
+@media (max-width:760px){.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-hint{display:none}.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-editor{font-size:13px;min-height:38px;padding:7px 10px}.inline-question-card .iq-footer{flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;padding-top:7px}.inline-question-card .iq-footer-nav{flex:1 1 100%;justify-content:space-between}.inline-question-card .iq-footer-actions{flex:1 1 100%;justify-content:space-between;min-width:0}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
 @media (pointer:coarse){.inline-question-card .iq-inline-collapse-btn{min-height:32px}.inline-question-card .iq-step{min-width:34px;min-height:34px}.inline-question-card .iq-option{min-height:38px;padding:7px 9px}.inline-question-card .iq-btn{min-height:38px;padding:7px 10px}}
 @media (max-width:420px){.iq-dock.iq-locator{gap:6px;padding:5px 8px;font-size:11.5px}.iq-locator-btn{padding:4px 8px;font-size:11px}.inline-question-card{padding:8px 9px;border-radius:10px}.inline-question-card .iq-inline-head{flex-wrap:nowrap}.inline-question-card .iq-inline-hint{display:none}}
 @media (prefers-reduced-motion:reduce){.inline-question-card,.inline-question-card *,.iq-dock.iq-locator,.iq-dock.iq-locator *{animation:none!important;transition:none!important}.iq-spinner{border-right-color:currentColor}}
+/* 框内字号智能分端自适应：桌面 13px、非苹果触屏 13.5px、苹果触屏文本输入 16px 防放大。 */
+@media (pointer: coarse){:root:not(.is-apple-touch) :is(.iq-other-row input,.iq-other-row textarea,.iq-editor,.inline-question-card .iq-editor){font-size:13.5px !important}}
+:root.is-apple-touch :is(.iq-other-row input,.iq-other-row textarea,.iq-editor,.inline-question-card .iq-editor){font-size:16px !important}
 `;
     const inlineMarker = '/* 思考框内联提问卡片与底部轻量定位胶囊：';
     const markerIndex = css.indexOf(inlineMarker);
@@ -52210,9 +53110,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     state.usageAnalyticsStale = true;
     if (msg.cooldowns_changed === true) scheduleUsageCooldownRefresh(msg);
     if (usageVisible() && (state.usageTab === 'analytics' || $('sheetBody')?.querySelector?.('[data-usage-workbench]'))) {
-      state.usageAnalyticsStale = false;
-      if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
-      else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+      if (typeof scheduleUsageAnalyticsRefresh === 'function') {
+        scheduleUsageAnalyticsRefresh();
+      } else {
+        state.usageAnalyticsStale = false;
+        if (typeof refreshUsageAnalyticsOnly === 'function') void refreshUsageAnalyticsOnly();
+        else if (typeof refreshUsageView === 'function') void refreshUsageView(true, false, false);
+      }
     }
     return true;
   }
@@ -54630,6 +55534,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (pre) {
           const wrapped=pre.classList.toggle('is-wrapped'), key=wrapKey(wrapBtn.dataset.wrapCode);
           if (wrapped) wrappedCode.add(key); else wrappedCode.delete(key);
+          markdownRenderRevision++;
           wrapBtn.setAttribute('aria-pressed',String(wrapped));
         }
         return;
@@ -56945,11 +57850,11 @@ function initWaitRelay() {
 .wr-wait-feedback[hidden]{display:none!important}
 /* ===== 通用按钮：触控高度不低于 40px，按压回弹走 transform 纯 GPU ===== */
 .wr-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;max-width:100%;padding:8px 13px;border:1px solid var(--line);border-radius:9px;background:var(--surface-soft);color:var(--ink-2);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:transform .12s ease}
-.wr-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}}
 .wr-btn:active:not(:disabled){transform:scale(.97)}
 .wr-btn:disabled{cursor:not-allowed;opacity:.55}
 .wr-btn-primary{border-color:var(--accent);background:var(--accent);color:var(--surface)}
-.wr-btn-primary:hover:not(:disabled){border-color:var(--accent);color:var(--surface)}
+@media (hover: hover) and (pointer: fine){.wr-btn-primary:hover:not(:disabled){border-color:var(--accent);color:var(--surface)}}
 /* ===== 配置弹窗：桌面居中对话框，≤768px 切底部抽屉（Bottom Sheet） ===== */
 .wr-modal-mask{position:fixed;inset:0;z-index:99992;display:flex;align-items:center;justify-content:center;padding:20px;background:color-mix(in srgb,var(--ink) 46%,transparent);animation:wr-mask-in .18s ease-out both}
 /* 暗色主题使用深色底变量压暗遮罩，避免浅色 --ink 造成泛白雾感。 */
@@ -56961,14 +57866,14 @@ function initWaitRelay() {
 .wr-modal-title{min-width:0;margin:0;font-size:14.5px;font-weight:650;line-height:1.4;overflow-wrap:anywhere}
 .wr-modal-sub{min-width:0;margin:3px 0 0;font-size:11.5px;color:var(--ink-3);line-height:1.5;overflow-wrap:anywhere}
 .wr-modal-close{flex:none;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin:-6px -8px -6px 0;border:0;border-radius:9px;background:transparent;color:var(--ink-3);font-family:inherit;font-size:15px;line-height:1;cursor:pointer;transition:transform .12s ease}
-.wr-modal-close:hover{background:var(--surface-soft);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-modal-close:hover{background:var(--surface-soft);color:var(--ink)}}
 .wr-modal-close:active{transform:scale(.92)}
 .wr-modal-body{flex:1 1 auto;min-height:0;max-width:100%;padding:12px 16px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
 .wr-field{margin:0 0 14px;min-width:0;max-width:100%}
 .wr-field-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;margin:0 0 7px}
 .wr-field-head>.wr-field-label{flex:0 1 auto;min-width:0;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wr-quick-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;min-height:30px;max-width:64%;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-2);font-family:inherit;font-size:11px;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;transition:transform .12s ease}
-.wr-quick-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-quick-btn:hover:not(:disabled){border-color:var(--line-strong);color:var(--ink)}}
 .wr-quick-btn:active:not(:disabled){transform:scale(.97)}
 .wr-quick-btn.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 .wr-quick-btn:disabled{cursor:not-allowed;opacity:.55}
@@ -56980,14 +57885,14 @@ function initWaitRelay() {
 .wr-filter::placeholder{color:var(--ink-3);opacity:1}
 .wr-filter:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .wr-search-clear{flex:none;display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border:1px solid var(--line);border-radius:999px;background:var(--surface-soft);color:var(--ink-3);font-family:inherit;font-size:14px;line-height:1;cursor:pointer;transition:transform .12s ease}
-.wr-search-clear:hover{color:var(--ink);border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-search-clear:hover{color:var(--ink);border-color:var(--line-strong)}}
 .wr-search-clear:active{transform:scale(.9)}
 .wr-search-clear[hidden]{display:none}
 /* 前置候选：双行卡片（第一行 选中图标+标题+状态/耗时胶囊，第二行 工作摘要） */
 .wr-cands{display:flex;flex-direction:column;gap:8px;max-width:100%;max-height:230px;overflow-y:auto;overflow-x:hidden;padding:1px}
-.wr-cand{display:flex;align-items:flex-start;gap:9px;width:100%;min-width:0;padding:9px 11px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;line-height:1.35;text-align:left;cursor:pointer;transition:transform .12s ease}
-.wr-cand:hover:not(:disabled){border-color:var(--line-strong);background:var(--surface-soft)}
-.wr-cand:active:not(:disabled){transform:scale(.985)}
+.wr-cand{display:flex;align-items:flex-start;gap:9px;width:100%;min-width:0;padding:9px 11px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;line-height:1.35;text-align:left;cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
+@media (hover: hover) and (pointer: fine){.wr-cand:hover:not(:disabled){border-color:var(--line-strong);background:var(--surface-soft)}}
+.wr-cand:active:not(:disabled){background:color-mix(in srgb,var(--accent) 7%,var(--surface-soft));border-color:color-mix(in srgb,var(--accent) 22%,var(--line))}
 .wr-cand.is-selected{border-color:var(--accent);background:var(--accent-soft)}
 .wr-cand:disabled{cursor:default;opacity:.72}
 .wr-cand.is-locked{border-style:dashed}
@@ -57015,7 +57920,7 @@ function initWaitRelay() {
 /* 接力附件：沿用主输入框 soft-btn 芯片视觉，支持自然换行与图片缩略图。 */
 .wr-att-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin:7px 0 0}
 .wr-att-add{min-height:36px;padding:6px 11px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12px;font-weight:600;line-height:1.3;cursor:pointer}
-.wr-att-add:hover{border-color:var(--line-strong);color:var(--ink)}
+@media (hover: hover) and (pointer: fine){.wr-att-add:hover{border-color:var(--line-strong);color:var(--ink)}}
 .wr-att-hint{min-width:0;color:var(--ink-3);font-size:11px;line-height:1.5}
 .wr-att-input{display:none}
 .wr-att-list{display:flex;flex-wrap:wrap;gap:6px;min-width:0;margin:7px 0 0}
@@ -57026,13 +57931,13 @@ function initWaitRelay() {
 .wr-att-ico svg{width:14px;height:14px;display:block}
 .wr-att-name{display:block;min-width:0;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wr-att-remove{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink-3);font-family:inherit;font-size:16px;line-height:1;cursor:pointer}
-.wr-att-remove:hover{background:var(--surface);color:var(--err)}
+@media (hover: hover) and (pointer: fine){.wr-att-remove:hover{background:var(--surface);color:var(--err)}}
 .wr-field.is-dragover .wr-prompt,.wr-field.is-dragover .wr-att-list{border-color:var(--accent);background:var(--accent-soft)}
 @media (max-width:480px){.wr-att-name{max-width:52vw}.wr-att-hint{flex-basis:100%}}
 @media (pointer:coarse){.wr-att-add,.wr-att-remove{min-height:44px}.wr-att-remove{width:36px}}
 .wr-seg{display:flex;flex-wrap:wrap;gap:8px;min-width:0}
 .wr-seg-btn{display:inline-flex;align-items:center;gap:6px;min-height:40px;max-width:100%;padding:7px 12px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;cursor:pointer;white-space:nowrap;transition:transform .12s ease}
-.wr-seg-btn:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-seg-btn:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-seg-btn:active:not(:disabled){transform:scale(.97)}
 .wr-seg-btn.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 /* 执行模式固定三等分：桌面与 320px 窄屏均保持单行，说明文字自然换行。 */
@@ -57058,7 +57963,7 @@ function initWaitRelay() {
 .wr-modal button:focus-visible,.wr-filter:focus-visible,.wr-prompt:focus-visible,.wr-num:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 /* ===== 执行模型：紧凑摘要 + 纯自定义展开面板（仅 transform/opacity 过渡） ===== */
 .wr-model-trigger{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:8px 11px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12.5px;line-height:1.4;text-align:left;cursor:pointer;transition:transform .12s ease}
-.wr-model-trigger:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-model-trigger:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-model-trigger:active:not(:disabled){transform:scale(.985)}
 .wr-model-trigger-main{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wr-model-trigger-state{flex:none;color:var(--ink-3);font-size:10.5px;font-weight:500}
@@ -57074,14 +57979,14 @@ function initWaitRelay() {
 .wr-model-sub-label:first-child{margin-top:0}
 .wr-model-engines,.wr-model-efforts,.wr-model-accounts{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
 .wr-model-pill{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:40px;max-width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:11.5px;font-weight:600;line-height:1.3;white-space:nowrap;cursor:pointer;transition:transform .12s ease}
-.wr-model-pill:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-model-pill:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-model-pill:active:not(:disabled){transform:scale(.97)}
 .wr-model-pill.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 .wr-model-pill.is-unlogged{opacity:.62}
 .wr-model-pill:disabled{cursor:not-allowed;opacity:.55}
 .wr-model-list{display:flex;flex-direction:column;gap:5px;max-height:238px;overflow-y:auto;overflow-x:hidden;padding:1px}
 .wr-model-option{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink-2);font-family:inherit;font-size:12px;line-height:1.4;text-align:left;cursor:pointer;transition:transform .12s ease}
-.wr-model-option:hover:not(:disabled){border-color:var(--line-strong)}
+@media (hover: hover) and (pointer: fine){.wr-model-option:hover:not(:disabled){border-color:var(--line-strong)}}
 .wr-model-option:active:not(:disabled){transform:scale(.99)}
 .wr-model-option.is-selected{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 .wr-model-option-name{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -57114,7 +58019,7 @@ function initWaitRelay() {
   .wr-modal-body{padding:10px 14px}
   .wr-modal-foot{padding:10px 14px;padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
   .wr-modal-foot .wr-btn{flex:1 1 auto;min-width:0}
-  .wr-filter,.wr-prompt,.wr-num{font-size:16px}
+  .wr-filter,.wr-prompt,.wr-num{font-size:13px}
   .wr-field-head{gap:6px}
   .wr-quick-btn{min-height:36px;max-width:62%;padding-left:8px;padding-right:8px}
   .wr-btn,.wr-seg-btn,.wr-pill-btn,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-account-action,.wr-model-search-clear{min-height:42px}
@@ -57127,6 +58032,9 @@ function initWaitRelay() {
 @media (prefers-reduced-motion:reduce){
   .wr-wait-banner,.wr-wait-body,.wr-wait-dot,.wr-modal-mask,.wr-modal,.wr-btn,.wr-seg-btn,.wr-quick-btn,.wr-cand,.wr-cand-check span,.wr-switch,.wr-switch::after,.wr-pill-btn,.wr-wait-toggle,.wr-modal-close,.wr-search-clear,.wr-model-trigger,.wr-model-pill,.wr-model-option,.wr-model-arrow,.wr-model-panel{transition:none!important;animation:none!important}
 }
+/* 框内字号智能分端自适应：桌面 13px、非苹果触屏 13.5px、苹果触屏文本输入 16px 防放大。 */
+@media (pointer:coarse){:root:not(.is-apple-touch) :is(.wr-filter,.wr-prompt,.wr-num){font-size:13.5px !important}}
+:root.is-apple-touch :is(.wr-filter,.wr-prompt,.wr-num){font-size:16px !important}
 `;
     const host = document.head || document.documentElement;
     if (host && typeof host.appendChild === 'function') host.appendChild(style);
@@ -59220,7 +60128,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 .tma-payload pre{margin:0;padding:0 10px 10px;font:12px/1.6 'JetBrains Mono',monospace;color:var(--ink,#1a2030);white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere}
 .tma-appr-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .tma-appr-foot .tma-btn{flex:0 0 auto;flex-shrink:0;white-space:nowrap}
-.tma-note{flex:1 1 140px;min-width:120px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:7px 10px;outline:none;transition:border-color .16s ease}
+.tma-note{flex:1 1 140px;min-width:120px;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:13px;padding:7px 10px;outline:none;transition:border-color .16s ease}
 .tma-note:focus{border-color:var(--accent,#4f63eb)}
 .tma-btn{flex:none;flex-shrink:0;white-space:nowrap;border:1px solid var(--line-strong,rgba(120,127,140,.24));border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font:600 12.5px/1 inherit;padding:8px 13px;cursor:pointer;transition:background .16s ease,opacity .16s ease,transform .16s ease}
 @media (hover:hover) and (pointer:fine){.tma-btn:hover{background:var(--hover,rgba(120,127,140,.1))}}
@@ -59244,7 +60152,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
 /* 长期记忆弹窗。 */
 .tma-mem-toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px}
-.tma-mem-search{flex:1;border:1px solid var(--line,#e2e6ee);border-radius:10px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:8px 12px;outline:none;transition:border-color .16s ease}
+.tma-mem-search{flex:1;border:1px solid var(--line,#e2e6ee);border-radius:10px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:13px;padding:8px 12px;outline:none;transition:border-color .16s ease}
 .tma-mem-search:focus{border-color:var(--accent,#4f63eb)}
 .tma-chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
 .tma-chip{border:1px solid var(--line,#e2e6ee);border-radius:999px;background:transparent;color:var(--ink-3,#7a828f);font:600 11.5px/1 inherit;padding:5px 11px;cursor:pointer;transition:background .16s ease,color .16s ease,border-color .16s ease}
@@ -59265,14 +60173,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 @media (hover:hover) and (pointer:fine){.tma-mini.del:hover{border-color:var(--err,#d94862);color:var(--err,#d94862)}}
 /* 启停开关：纯 transform 滑块。 */
 .tma-switch{position:relative;flex:none;width:34px;height:20px;display:inline-block;cursor:pointer}
-.tma-switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;font-size:16px}
+.tma-switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
 .tma-switch i{position:absolute;inset:0;border-radius:999px;background:var(--hover,rgba(120,127,140,.28));transition:background .18s ease;pointer-events:none}
 .tma-switch i::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--surface,#fff);box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .18s cubic-bezier(.22,1,.36,1)}
 .tma-switch input:checked + i{background:var(--ok,#13966b)}
 .tma-switch input:checked + i::after{transform:translateX(14px)}
-/* 新建/就地编辑表单：移动端输入字号全部 >=16px。 */
+/* 新建/就地编辑表单：字号智能分端自适应（桌面 13px / 非苹果触屏 13.5px / 苹果触屏文本输入 16px 防放大）。 */
 .tma-form{border:1px solid var(--accent,#4f63eb);border-radius:12px;padding:11px;margin-bottom:10px;background:var(--accent-soft,rgba(79,99,235,.06));animation:tmaFadeIn .2s ease both}
-.tma-form input,.tma-form textarea,.tma-form select{width:100%;box-sizing:border-box;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:16px;padding:8px 10px;outline:none;margin-bottom:8px;font-family:inherit}
+.tma-form input,.tma-form textarea,.tma-form select{width:100%;box-sizing:border-box;border:1px solid var(--line,#e2e6ee);border-radius:9px;background:var(--surface,#fff);color:var(--ink,#1a2030);font-size:13px;padding:8px 10px;outline:none;margin-bottom:8px;font-family:inherit}
+@media (pointer:coarse){:root:not(.is-apple-touch) :is(.tma-note,.tma-mem-search,.tma-form input,.tma-form textarea){font-size:13.5px}}
+:root.is-apple-touch :is(.tma-note,.tma-mem-search,.tma-form input,.tma-form textarea){font-size:16px}
 .tma-form textarea{min-height:64px;resize:vertical}
 .tma-form-row{display:flex;gap:8px}
 .tma-form-row>*{flex:1;min-width:0}
@@ -60409,8 +61319,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '@media(max-width:640px){.spws-mask{align-items:flex-end;padding:0}.spws-modal{width:100%;border-radius:16px 16px 0 0;max-height:calc(86dvh - env(safe-area-inset-bottom,0px))}}',
     '.spws-modal h3{margin:0;font-size:15px;color:var(--ink,#141824);display:flex;align-items:center;gap:8px}',
     '.spws-modal label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--ink-3,#667085)}',
-    '.spws-modal input[type=text],.spws-modal textarea,.spws-modal select{font:inherit;font-size:16px;color:var(--ink,#141824);background:var(--surface-soft,#f3f5f9);border:1px solid var(--line,rgba(15,23,42,.08));border-radius:9px;padding:8px 10px;min-width:0;width:100%}',
+    '.spws-modal input[type=text],.spws-modal textarea,.spws-modal select{font:inherit;font-size:13px;color:var(--ink,#141824);background:var(--surface-soft,#f3f5f9);border:1px solid var(--line,rgba(15,23,42,.08));border-radius:9px;padding:8px 10px;min-width:0;width:100%}',
     '.spws-modal textarea{font-size:13px;resize:vertical;min-height:56px}',
+    '@media (pointer:coarse){:root:not(.is-apple-touch) .spws-modal :is(input[type=text],textarea){font-size:13.5px}}',
+    ':root.is-apple-touch .spws-modal :is(input[type=text],textarea){font-size:16px}',
     '.spws-modal .spws-check-inline{flex-direction:row;align-items:center;gap:8px;min-height:36px;padding:4px 0;cursor:pointer;color:var(--ink-2,#475467);font-size:12.5px}',
     '.spws-modal .spws-check-inline input{flex:none;width:18px;height:18px;accent-color:var(--accent,#4f63eb)}',
     '.spws-type-pick{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}',
@@ -61470,6 +62382,7 @@ function initTailAIEventsConnectors() {
 .ec-label{display:block;margin:0 0 6px;color:var(--ink-2,#455166);font-size:12px;font-weight:650;line-height:1.4}
 .ec-hint{margin:6px 0 0;color:var(--ink-3,#7b8494);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 .ec-input,.ec-select,.ec-textarea{display:block;width:100%;min-width:0;min-height:38px;margin:0;padding:8px 11px;border:1px solid var(--line,#e5e7eb);border-radius:9px;outline:0;background:var(--surface-soft,#f3f5f9);color:var(--ink,#172033);font-family:inherit;font-size:12.5px;line-height:1.45}
+.ec-root input,.ec-root textarea,.ec-root select{font-size:13px}
 .ec-textarea{min-height:88px;resize:vertical;overflow-wrap:anywhere}
 .ec-input::placeholder,.ec-textarea::placeholder{color:var(--ink-3,#7b8494);opacity:1}
 .ec-input:focus,.ec-select:focus,.ec-textarea:focus{border-color:var(--accent,#4f63eb);box-shadow:0 0 0 3px var(--accent-soft,rgba(79,99,235,.1))}
@@ -61532,16 +62445,18 @@ function initTailAIEventsConnectors() {
 .ec-secret-note{margin:4px 0 0;font-size:11px;color:var(--ink-3,#7b8494);line-height:1.5;overflow-wrap:anywhere}
 .ec-divider{height:1px;margin:16px 0;background:var(--line,#e5e7eb)}
 .ec-readonly-note{margin:0 0 10px;padding:8px 11px;border:1px dashed var(--line,#e5e7eb);border-radius:9px;font-size:11px;color:var(--ink-3,#7b8494);line-height:1.6;overflow-wrap:anywhere}
-/* ===== 手机窄屏：底部抽屉 + 输入字号 16px 防 iOS 聚焦放大 ===== */
+/* ===== 手机窄屏：底部抽屉；输入字号由智能分端规则控制 ===== */
 @media (max-width:640px){
   .ec-mask{align-items:flex-end;padding:0}
   .ec-modal{max-width:100%;max-height:90vh;border:0;border-radius:16px 16px 0 0}
   .ec-head{padding:13px 14px 10px}
   .ec-modal-body{padding:10px 14px}
-  .ec-root input,.ec-root textarea,.ec-root select{font-size:16px}
   .ec-btn,.ec-tab-btn{min-height:42px}
   .ec-form-grid{grid-template-columns:1fr}
 }
+/* 非苹果触屏文本输入 13.5px；仅苹果触屏保留 16px 防止 Safari 聚焦自动放大（下拉框不强制 16px）。 */
+@media (pointer:coarse){:root:not(.is-apple-touch) .ec-root :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:13.5px}}
+:root.is-apple-touch .ec-root :is(input:not([type="checkbox"]):not([type="radio"]),textarea){font-size:16px}
 @media (pointer:coarse){.ec-btn,.ec-tab-btn{min-height:44px}}
 /* 减少动态效果时关闭过渡与弹簧动画，状态变化仍以文字与颜色明确表达（全部样式零毛玻璃滤镜）。 */
 @media (prefers-reduced-motion:reduce){
@@ -62394,7 +63309,7 @@ function initTailAIEventsConnectors() {
       pane.style.opacity = '';
     });
   }
-  function switchTab(key) {
+  function switchTab(key, immediate) {
     if (!(key in TAB_INDEX)) return;
     const viewport = state.viewport;
     const previous = state.panes[state.activeTab];
@@ -62416,7 +63331,7 @@ function initTailAIEventsConnectors() {
         pane.setAttribute('aria-hidden', tab.key === key ? 'false' : 'true');
       }
     });
-    if (viewport && previous && next && previous !== next) {
+    if (viewport && previous && next && previous !== next && !immediate) {
       const toHeight = next.getBoundingClientRect().height;
       let reduced = false;
       try { reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) { /* 默认动画 */ }
@@ -62512,7 +63427,7 @@ function initTailAIEventsConnectors() {
     return true;
   }
   function afterSheetOpen(tab) {
-    switchTab(tab);
+    switchTab(tab, true);
     Promise.all([loadTriggers(true), loadRuns()])
       .then(() => { if (tab === 'connectors') return loadSecrets(); })
       .catch((error) => {

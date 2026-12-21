@@ -303,7 +303,7 @@ function initMotionCraft() {
     const activeRect = active.getBoundingClientRect();
     const width = active.offsetWidth;
     const height = active.offsetHeight;
-    // .mc-tap-active 以中心 scale(.955)：按布局尺寸还原缩放产生的左右/上下视觉内缩。
+    // .mc-tap-control 以中心 scale(.97/.96)：按布局尺寸还原缩放产生的左右/上下视觉内缩。
     const insetX = width > 0 && Math.abs(activeRect.width - width) > 0.5 ? (width - activeRect.width) / 2 : 0;
     const insetY = height > 0 && Math.abs(activeRect.height - height) > 0.5 ? (height - activeRect.height) / 2 : 0;
     return {
@@ -541,6 +541,386 @@ function initMotionCraft() {
     }, true);
   }
 
+  // ---------- 全站轻量自定义下拉框（13px 渐进增强） ----------
+  const customSelectSelector = 'select:not([multiple]):not([size]):not([data-native-select])';
+  const selectToTrigger = new WeakMap();
+  const triggerToSelect = new WeakMap();
+  const enhancedSelects = new Set();
+  let csPopover = null;
+  let csActiveSelect = null;
+  let csActiveTrigger = null;
+  let csActiveOptionIndex = -1;
+  let csCloseTimer = 0;
+  let csObserver = null;
+  let csScanScheduled = false;
+  let csInstalled = false;
+
+  function ensureSelectPopover() {
+    if (csPopover && csPopover.isConnected !== false) return csPopover;
+    const existing = document.getElementById ? document.getElementById('csPopover') : null;
+    if (existing) { csPopover = existing; return csPopover; }
+    if (!document.body) return null;
+    const pop = document.createElement('div');
+    pop.id = 'csPopover';
+    pop.className = 'cs-popover';
+    pop.setAttribute('role', 'listbox');
+    pop.hidden = true;
+    document.body.appendChild(pop);
+    csPopover = pop;
+    return pop;
+  }
+
+  // 仅在值真正变化时写 DOM，避免 MutationObserver 与属性同步形成死循环。
+  function syncSelectTrigger(select) {
+    if (!select) return;
+    const trigger = selectToTrigger.get(select);
+    if (!trigger) return;
+    const options = select.options || [];
+    const selected = select.selectedIndex >= 0 && select.selectedIndex < options.length ? options[select.selectedIndex] : null;
+    const nextText = selected && selected.textContent != null ? String(selected.textContent).trim() : '';
+    const nextDisabled = Boolean(select.disabled);
+    const nextHidden = Boolean(select.hidden);
+    const label = trigger.querySelector ? trigger.querySelector('.cs-trigger-label') : null;
+    if (label && label.textContent !== nextText) {
+      label.textContent = nextText;
+      if (trigger.title !== nextText) trigger.title = nextText;
+    }
+    if (trigger.disabled !== nextDisabled) trigger.disabled = nextDisabled;
+    if (trigger.hidden !== nextHidden) trigger.hidden = nextHidden;
+    if (nextDisabled && csActiveSelect === select) closeCustomSelectPopover();
+  }
+
+  function enhanceSelect(select) {
+    if (!select || select.tagName !== 'SELECT' || select.hasAttribute('data-cs-ready') || selectToTrigger.has(select)) return null;
+    if (select.multiple || select.hasAttribute('size')) return null;
+    if (select.closest && select.closest('#csPopover')) return null;
+    if (!select.parentNode) return null;
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'cs-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    const label = document.createElement('span');
+    label.className = 'cs-trigger-label';
+    const arrow = document.createElement('span');
+    arrow.className = 'cs-trigger-arrow';
+    arrow.setAttribute('aria-hidden', 'true');
+    trigger.appendChild(label);
+    trigger.appendChild(arrow);
+    if (select.id) trigger.setAttribute('data-cs-for', select.id);
+    // 插到 select 前方：label 内首个可标注元素变成 button，点 label 不会误触隐藏的原生 select。
+    if (typeof select.before === 'function') select.before(trigger);
+    else select.parentNode.insertBefore(trigger, select);
+    select.classList.add('cs-native-select');
+    select.setAttribute('tabindex', '-1');
+    select.setAttribute('aria-hidden', 'true');
+    select.setAttribute('data-cs-ready', '1');
+    selectToTrigger.set(select, trigger);
+    triggerToSelect.set(trigger, select);
+    enhancedSelects.add(select);
+    syncSelectTrigger(select);
+    return trigger;
+  }
+
+  function scanCustomSelects(scope) {
+    if (destroyed) return;
+    const rootNode = scope && typeof scope.querySelectorAll === 'function' ? scope : document;
+    if (scope && scope.nodeType === 1 && scope.matches && scope.matches(customSelectSelector) && !scope.hasAttribute('data-cs-ready')) {
+      enhanceSelect(scope);
+    }
+    if (rootNode && typeof rootNode.querySelectorAll === 'function') {
+      let list = [];
+      try { list = Array.from(rootNode.querySelectorAll(customSelectSelector)); } catch (_) { list = []; }
+      for (const select of list) {
+        if (select && select.tagName === 'SELECT' && !select.hasAttribute('data-cs-ready')) enhanceSelect(select);
+      }
+    }
+    for (const select of Array.from(enhancedSelects)) {
+      if (!select || (!select.isConnected && select.parentNode == null)) {
+        const trigger = selectToTrigger.get(select);
+        if (trigger) triggerToSelect.delete(trigger);
+        selectToTrigger.delete(select);
+        enhancedSelects.delete(select);
+        continue;
+      }
+      syncSelectTrigger(select);
+    }
+  }
+
+  function syncCustomSelects(scope) {
+    if (destroyed) return;
+    ensureSelectPopover();
+    scanCustomSelects(scope || document);
+  }
+
+  function updateCustomActiveOption() {
+    if (!csPopover || typeof csPopover.querySelectorAll !== 'function') return;
+    const items = Array.from(csPopover.querySelectorAll('.cs-option'));
+    items.forEach((item, index) => {
+      const active = index === csActiveOptionIndex;
+      if (item.classList && item.classList.contains('is-active') !== active) item.classList.toggle('is-active', active);
+    });
+    const current = csActiveOptionIndex >= 0 ? items[csActiveOptionIndex] : null;
+    if (current && typeof current.scrollIntoView === 'function') {
+      try { current.scrollIntoView({ block: 'nearest' }); } catch (_) { /* 静默 */ }
+    }
+  }
+
+  function renderCustomOptions(select) {
+    const pop = ensureSelectPopover();
+    if (!pop) return;
+    while (pop.firstChild) pop.removeChild(pop.firstChild);
+    const options = Array.from(select.options || []);
+    options.forEach((opt, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'option');
+      btn.className = 'cs-option' + (opt.selected ? ' is-selected' : '');
+      btn.setAttribute('aria-selected', opt.selected ? 'true' : 'false');
+      btn.setAttribute('data-cs-index', String(index));
+      if (opt.disabled) btn.disabled = true;
+      const text = document.createElement('span');
+      text.className = 'cs-opt-text';
+      text.textContent = opt.textContent == null ? '' : String(opt.textContent).trim();
+      const check = document.createElement('span');
+      check.className = 'cs-opt-check';
+      check.setAttribute('aria-hidden', 'true');
+      check.textContent = '✓';
+      btn.appendChild(text);
+      btn.appendChild(check);
+      pop.appendChild(btn);
+    });
+    let initial = -1;
+    if (select.selectedIndex >= 0 && options[select.selectedIndex] && !options[select.selectedIndex].disabled) {
+      initial = select.selectedIndex;
+    }
+    if (initial < 0) {
+      for (let i = 0; i < options.length; i++) {
+        if (!options[i].disabled) { initial = i; break; }
+      }
+    }
+    csActiveOptionIndex = initial;
+    updateCustomActiveOption();
+  }
+
+  function positionCustomPopover(trigger) {
+    const pop = ensureSelectPopover();
+    if (!pop || !trigger || typeof trigger.getBoundingClientRect !== 'function') return;
+    const rect = trigger.getBoundingClientRect() || { left: 0, top: 0, bottom: 0, width: 0 };
+    const vw = Number(window.innerWidth) || 0;
+    const vh = Number(window.innerHeight) || 0;
+    const width = Math.min(Math.max(Number(rect.width) || 0, 148), Math.max(0, vw - 16));
+    const left = Math.max(8, Math.min(Number(rect.left) || 0, vw - width - 8));
+    pop.style.width = width + 'px';
+    pop.style.left = left + 'px';
+    const below = Math.max(0, vh - (Number(rect.bottom) || 0));
+    const above = Math.max(0, Number(rect.top) || 0);
+    const openUp = below < 190 && above > below;
+    if (openUp) {
+      pop.style.top = 'auto';
+      pop.style.bottom = (vh - (Number(rect.top) || 0) + 5) + 'px';
+      pop.style.transformOrigin = 'bottom center';
+      pop.style.maxHeight = Math.min(268, Math.max(80, above - 10)) + 'px';
+    } else {
+      pop.style.bottom = 'auto';
+      pop.style.top = ((Number(rect.bottom) || 0) + 5) + 'px';
+      pop.style.transformOrigin = 'top center';
+      pop.style.maxHeight = Math.min(268, Math.max(80, below - 10)) + 'px';
+    }
+  }
+
+  function closeCustomSelectPopover(immediate) {
+    const pop = csPopover;
+    const trigger = csActiveTrigger;
+    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    csActiveSelect = null;
+    csActiveTrigger = null;
+    csActiveOptionIndex = -1;
+    if (!pop || pop.hidden) return;
+    if (csCloseTimer) { clearLater(csCloseTimer); csCloseTimer = 0; }
+    if (immediate) {
+      pop.classList.remove('is-open', 'is-closing');
+      pop.hidden = true;
+      return;
+    }
+    pop.classList.remove('is-open');
+    if (!pop.classList.contains('is-closing')) pop.classList.add('is-closing');
+    const finish = () => {
+      csCloseTimer = 0;
+      if (csActiveSelect) return;
+      pop.classList.remove('is-closing');
+      pop.hidden = true;
+    };
+    if (shouldAnimate()) csCloseTimer = later(finish, 150);
+    else finish();
+  }
+
+  function openCustomSelectPopover(select, trigger) {
+    const pop = ensureSelectPopover();
+    if (!pop) return;
+    if (csCloseTimer) { clearLater(csCloseTimer); csCloseTimer = 0; }
+    if (csActiveTrigger && csActiveTrigger !== trigger) csActiveTrigger.setAttribute('aria-expanded', 'false');
+    pop.classList.remove('is-closing', 'is-open');
+    pop.hidden = false;
+    csActiveSelect = select;
+    csActiveTrigger = trigger;
+    trigger.setAttribute('aria-expanded', 'true');
+    renderCustomOptions(select);
+    positionCustomPopover(trigger);
+    void pop.offsetWidth;
+    nextFrame(() => {
+      if (csActiveSelect !== select || !csPopover || csPopover.hidden) return;
+      if (!csPopover.classList.contains('is-open')) csPopover.classList.add('is-open');
+    });
+  }
+
+  function toggleCustomSelect(select, trigger) {
+    if (csActiveSelect === select && csPopover && !csPopover.hidden) {
+      closeCustomSelectPopover();
+      return;
+    }
+    openCustomSelectPopover(select, trigger);
+  }
+
+  function chooseCustomOption(select, index) {
+    if (!select) return;
+    const opt = select.options ? select.options[index] : null;
+    if (!opt || opt.disabled) return;
+    const changed = select.selectedIndex !== index;
+    if (changed) {
+      select.selectedIndex = index;
+      select.value = opt.value;
+    }
+    syncSelectTrigger(select);
+    const trigger = selectToTrigger.get(select);
+    closeCustomSelectPopover();
+    if (changed) {
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (trigger && typeof trigger.focus === 'function') {
+      try { trigger.focus({ preventScroll: true }); } catch (_) { /* 静默 */ }
+    }
+  }
+
+  function moveCustomActive(delta) {
+    const pop = csPopover;
+    if (!pop || typeof pop.querySelectorAll !== 'function') return;
+    const items = Array.from(pop.querySelectorAll('.cs-option'));
+    if (!items.length) return;
+    let index = csActiveOptionIndex;
+    if (index < 0) index = delta > 0 ? -1 : 0;
+    for (let step = 0; step < items.length; step++) {
+      index = (index + delta + items.length) % items.length;
+      if (!items[index].disabled) { csActiveOptionIndex = index; updateCustomActiveOption(); return; }
+    }
+  }
+
+  function scheduleCustomSelectScan() {
+    if (destroyed || csScanScheduled) return;
+    csScanScheduled = true;
+    const run = () => {
+      csScanScheduled = false;
+      if (!destroyed) scanCustomSelects(document);
+    };
+    if (typeof queueMicrotask === 'function') queueMicrotask(run);
+    else later(run, 0);
+  }
+
+  function installCustomSelects() {
+    if (csInstalled || destroyed) return;
+    csInstalled = true;
+    ensureSelectPopover();
+    scanCustomSelects(document);
+    document.addEventListener('change', (event) => {
+      const target = event.target;
+      if (target && target.tagName === 'SELECT') syncSelectTrigger(target);
+    }, true);
+    document.addEventListener('input', (event) => {
+      const target = event.target;
+      if (target && target.tagName === 'SELECT') syncSelectTrigger(target);
+    }, true);
+    document.addEventListener('click', (event) => {
+      const target = event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const trigger = target.closest('.cs-trigger');
+      if (trigger && triggerToSelect.has(trigger)) {
+        const select = triggerToSelect.get(trigger);
+        if (trigger.disabled || !select || select.disabled) return;
+        event.preventDefault();
+        toggleCustomSelect(select, trigger);
+        return;
+      }
+      if (!csActiveSelect || !csPopover || csPopover.hidden) return;
+      const option = target.closest('.cs-option');
+      if (option && csPopover.contains(option)) {
+        event.preventDefault();
+        chooseCustomOption(csActiveSelect, Number(option.getAttribute('data-cs-index')));
+        return;
+      }
+      if (!csPopover.contains(target)) closeCustomSelectPopover();
+    }, true);
+    document.addEventListener('keydown', (event) => {
+      if (!csActiveSelect || !csPopover || csPopover.hidden) return;
+      const key = event.key;
+      if (key === 'ArrowDown') { event.preventDefault(); moveCustomActive(1); }
+      else if (key === 'ArrowUp') { event.preventDefault(); moveCustomActive(-1); }
+      else if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+        event.preventDefault();
+        if (csActiveOptionIndex >= 0) chooseCustomOption(csActiveSelect, csActiveOptionIndex);
+      } else if (key === 'Escape') {
+        event.preventDefault();
+        const trigger = csActiveTrigger;
+        closeCustomSelectPopover();
+        if (trigger && typeof trigger.focus === 'function') {
+          try { trigger.focus({ preventScroll: true }); } catch (_) { /* 静默 */ }
+        }
+      } else if (key === 'Tab') {
+        closeCustomSelectPopover();
+      }
+    }, true);
+    document.addEventListener('scroll', (event) => {
+      if (!csActiveSelect || !csPopover || csPopover.hidden) return;
+      if (event.target !== csPopover) closeCustomSelectPopover();
+    }, true);
+    window.addEventListener('resize', () => {
+      if (csActiveSelect) closeCustomSelectPopover();
+    }, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && csActiveSelect) closeCustomSelectPopover();
+    }, { passive: true });
+    if (typeof window.MutationObserver === 'function' && document.body) {
+      csObserver = new window.MutationObserver((records) => {
+        let needsScan = false;
+        for (const record of records) {
+          const target = record.target;
+          if (record.type === 'childList') {
+            if (target && target.id === 'csPopover') continue;
+            if (target && typeof target.closest === 'function' && target.closest('#csPopover,.cs-trigger')) continue;
+            if (target && target.tagName === 'SELECT') { needsScan = true; continue; }
+            const added = Array.from(record.addedNodes || []);
+            for (const node of added) {
+              if (!node || node.nodeType !== 1) continue;
+              if (node.classList && (node.classList.contains('cs-trigger') || node.classList.contains('cs-option'))) continue;
+              if (node.id === 'csPopover') continue;
+              if (node.tagName === 'SELECT' || node.tagName === 'OPTION' || node.tagName === 'OPTGROUP'
+                || (typeof node.querySelector === 'function' && node.querySelector('select'))) {
+                needsScan = true;
+                break;
+              }
+            }
+          } else if (record.type === 'attributes') {
+            if (target && target.tagName === 'SELECT' && selectToTrigger.has(target)) {
+              syncSelectTrigger(target);
+            }
+          }
+        }
+        if (needsScan) scheduleCustomSelectScan();
+      });
+      csObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'hidden'] });
+    }
+  }
+
   function shake(el) {
     if (!el?.classList || !shouldAnimate()) return;
     const old = shakeTimers.get(el);
@@ -572,11 +952,26 @@ function initMotionCraft() {
     }, kind === 'theme' ? 440 : 540));
   }
 
-  // iPad/Safari 对原生 :active 的反馈不可靠：用委托指针事件提供统一、可感知的微压反馈。
+  // iPad/Safari 对原生 :active 的反馈不可靠：用委托指针事件提供统一的分级微压反馈。
+  // 小控件微缩，宽行/大卡片仅温和底色高亮；触屏滚动区加入 65ms 意图延迟与 8px 位移/scroll 取消。
   // 仅切换类名，不拦截默认行为、不读写布局尺寸，也不改变原生 click 的触发顺序。
-  const tapSelector = 'button,a[href],summary,[role="button"],[role="tab"],[onclick],.soft-btn,.solid-btn,.ghost-icon-btn,.top-usage-btn,.thread-row,.side-thread,.thread-item,.session-item,.folder-head,.folder-row,.subagent-card,.multi-acct-toggle,.quota-card summary,.inbox-card,#inboxPanel [data-inbox-id],.bcard,[data-run]';
+  const tapControlSelector = 'button,a[href],[role="tab"],.soft-btn,.solid-btn,.ghost-icon-btn,.top-usage-btn,.multi-acct-toggle';
+  const tapSurfaceSelector = 'summary,[role="button"],[onclick],.thread-row,.side-thread,.thread-item,.session-item,.folder-head,.folder-row,.subagent-card,.quota-card summary,.inbox-card,#inboxPanel [data-inbox-id],.bcard,[data-run]';
+  const tapSelector = tapControlSelector + ',' + tapSurfaceSelector;
+  // 显式宽行/大卡片选择器（不含 [onclick]）：用于区分「宽行表面」与带 onclick 的小控件。
+  const tapSurfaceOwnSelector = 'summary,[role="button"],.thread-row,.side-thread,.thread-item,.session-item,.folder-head,.folder-row,.subagent-card,.quota-card summary,.inbox-card,#inboxPanel [data-inbox-id],.bcard,[data-run]';
+  const tapFormFieldSelector = 'input,textarea,select,option,label,[contenteditable="true"]';
+  const tapFixedBarSelector = '.composer-stage,.composer-island,.composer-input-shell,.composer-actions,.composer-running-row,.floating-header,.topbar,.mon-topbar,.side-foot,.side-dock,[data-tap-immediate]';
+  const TAP_INTENT_MS = 65;
+  const TAP_MOVE_LIMIT = 8;
+  const TAP_QUICK_FLASH_MS = 75;
+  const TAP_RELEASE_MS = 45;
+  const TAP_SURFACE_MAX_W = 260;
+  const TAP_SURFACE_MAX_H = 120;
+  const TAP_COMPACT_MAX = 44;
   const activeTaps = new Map();
   const tapTimers = new WeakMap();
+  const tapLit = new Set();
 
   function installTapFeedbackStyle() {
     if (document.getElementById('mcTapFeedbackStyle')) return;
@@ -584,65 +979,253 @@ function initMotionCraft() {
     style.id = 'mcTapFeedbackStyle';
     style.textContent = `
 .usage-refresh-btn.is-busy::before{content:"";display:inline-block;width:1em;height:1em;margin-inline-end:.34em;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.12em;animation:mc-feedback-spin .7s linear infinite}
-.mc-tap-active{transform:scale(.955)!important;filter:brightness(.94) saturate(1.04)!important;background-color:color-mix(in srgb,var(--accent) 12%,var(--surface-soft,transparent))!important;border-color:color-mix(in srgb,var(--accent) 44%,var(--line))!important;transition:transform 90ms ease-out,filter 90ms ease-out,background-color 90ms ease-out,border-color 90ms ease-out!important;will-change:transform,filter}
+.mc-tap-control{transform:scale(.97)!important;background-color:color-mix(in srgb,var(--ink) 6%,var(--surface-soft,transparent))!important;transition:transform 80ms ease-out,background-color 80ms ease-out!important}
+.mc-tap-control.mc-tap-compact{transform:scale(.96)!important}
+.mc-tap-surface{transform:none!important;filter:none!important;background-color:color-mix(in srgb,var(--accent) 7%,var(--surface-soft,transparent))!important;border-color:color-mix(in srgb,var(--accent) 20%,var(--line,transparent))!important;transition:background-color 80ms ease-out,border-color 80ms ease-out!important}
 .mc-feedback-spin{display:inline-block;width:1em;height:1em;margin-inline-end:.34em;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.12em;animation:mc-feedback-spin .7s linear infinite}
 @keyframes mc-feedback-spin{to{transform:rotate(360deg)}}
 .is-feedback-ok{color:var(--ok,#16803a)!important;border-color:color-mix(in srgb,var(--ok,#16803a) 46%,var(--line))!important;background-color:color-mix(in srgb,var(--ok,#16803a) 10%,var(--surface-soft,transparent))!important}
 .is-feedback-error{color:var(--danger,#c33)!important;border-color:color-mix(in srgb,var(--danger,#c33) 46%,var(--line))!important}
 .mc-feedback-swap{opacity:0;transition:opacity 110ms ease}
 #subagentBody.mc-subagent-loading::before{content:"正在刷新执行详情…";position:sticky;top:0;z-index:2;display:block;margin:0 0 8px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface-soft,var(--panel));color:var(--ink-3);font-size:12px;pointer-events:none}
-@media(prefers-reduced-motion:reduce){.mc-tap-active{transform:none!important;filter:none!important;background-color:color-mix(in srgb,var(--accent) 16%,var(--surface-soft,transparent))!important;border-color:var(--accent)!important;transition:none!important}.mc-feedback-spin{animation-duration:1.4s}.mc-feedback-swap{transition:none}}
+@media(prefers-reduced-motion:reduce){.mc-tap-control,.mc-tap-control.mc-tap-compact,.mc-tap-surface{transform:none!important;filter:none!important;transition:none!important;background-color:color-mix(in srgb,var(--accent) 8%,var(--surface-soft,transparent))!important;border-color:color-mix(in srgb,var(--accent) 18%,var(--line,transparent))!important}.mc-feedback-spin{animation-duration:1.4s}.mc-feedback-swap{transition:none}}
 `;
     (document.head || root).appendChild(style);
   }
 
+  function clearTapTimer(el) {
+    const old = tapTimers.get(el);
+    if (!old) return;
+    clearLater(old);
+    tapTimers.delete(el);
+  }
+
+  function removeTapClasses(el) {
+    if (!el?.classList) return;
+    el.classList.remove('mc-tap-control', 'mc-tap-compact', 'mc-tap-surface');
+    tapLit.delete(el);
+  }
+
+  function addTapClasses(el, kind, compact) {
+    if (!el?.classList) return;
+    clearTapTimer(el);
+    el.classList.remove('mc-tap-control', 'mc-tap-compact', 'mc-tap-surface');
+    if (kind === 'surface') {
+      el.classList.add('mc-tap-surface');
+    } else {
+      el.classList.add('mc-tap-control');
+      if (compact) el.classList.add('mc-tap-compact');
+    }
+    tapLit.add(el);
+  }
+
+  function scheduleTapRelease(el, delay) {
+    if (!el?.classList) return;
+    clearTapTimer(el);
+    const timer = later(() => {
+      tapTimers.delete(el);
+      removeTapClasses(el);
+    }, delay);
+    tapTimers.set(el, timer);
+  }
+
+  function clearTapState(state) {
+    if (!state) return;
+    if (state.intentTimer) { clearLater(state.intentTimer); state.intentTimer = 0; }
+    state.cancelled = true;
+    if (state.pointerId != null && activeTaps.get(state.pointerId) === state) activeTaps.delete(state.pointerId);
+    if (state.el) {
+      clearTapTimer(state.el);
+      removeTapClasses(state.el);
+    }
+  }
+
   function tapTarget(target) {
-    const el = target && target.closest ? target.closest(tapSelector) : null;
+    if (!target || typeof target.closest !== 'function') return null;
+    const field = target.closest(tapFormFieldSelector);
+    // 表单控件与可编辑区域豁免；仅当命中真实按钮元素（含 label 内独立按钮）才放行。
+    if (field && !target.closest('button,input[type="button"],input[type="submit"],input[type="reset"],a[href],[role="tab"]')) return null;
+    const el = target.closest(tapSelector);
     if (!el || el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.closest?.('[hidden]')) return null;
     return el;
   }
 
-  function releaseTap(event, immediate = false) {
-    const el = activeTaps.get(event.pointerId);
-    if (!el) return;
-    activeTaps.delete(event.pointerId);
-    const remove = () => {
-      el.classList.remove('mc-tap-active');
-      if (tapTimers.get(el) === timer) tapTimers.delete(el);
-    };
-    const old = tapTimers.get(el);
-    if (old) clearLater(old);
-    // 快速轻点也至少保留 110ms，确保压力态不是一帧即逝；长按松开后同样完整回弹。
-    const timer = immediate ? null : later(remove, 110);
-    if (timer) tapTimers.set(el, timer);
-    else remove();
+  function tapStyleOf(el) {
+    if (!el || typeof window.getComputedStyle !== 'function') return null;
+    try { return window.getComputedStyle(el); } catch (_) { return null; }
+  }
+
+  // 尺寸安全阀：超过 260×120 一律降级为表面；显式宽行/大卡片也按表面处理（零缩放）。
+  function classifyTap(el) {
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const width = rect ? Number(rect.width) || 0 : 0;
+    const height = rect ? Number(rect.height) || 0 : 0;
+    if (width > TAP_SURFACE_MAX_W || height > TAP_SURFACE_MAX_H) return { kind: 'surface', compact: false };
+    const isControl = el.matches?.(tapControlSelector) === true;
+    const isSurface = el.matches?.(tapSurfaceSelector) === true;
+    if (isSurface) {
+      const explicitSurface = el.matches?.(tapSurfaceOwnSelector) === true;
+      // 内层独立小按钮（例如带 onclick 的 button/.multi-acct-toggle）仍按小控件处理。
+      if (!isControl || explicitSurface) return { kind: 'surface', compact: false };
+    }
+    const kind = isControl ? 'control' : 'surface';
+    const compact = kind === 'control' && width > 0 && height > 0 && width <= TAP_COMPACT_MAX && height <= TAP_COMPACT_MAX;
+    return { kind, compact };
+  }
+
+  // 可滚动容器判定：overflow 允许滚动且该轴确有可滚动距离。
+  function isTapScrollContainer(node, style) {
+    if (!node) return false;
+    const oy = style ? String(style.overflowY || '') : '';
+    const ox = style ? String(style.overflowX || '') : '';
+    const scrollY = Number(node.scrollHeight) > Number(node.clientHeight) + 1;
+    const scrollX = Number(node.scrollWidth) > Number(node.clientWidth) + 1;
+    return (/(auto|scroll|overlay)/.test(oy) && scrollY) || (/(auto|scroll|overlay)/.test(ox) && scrollX);
+  }
+
+  // 排除 fixed/sticky 顶底栏与输入发送区紧凑小按钮：这些区域无需滚动意图延迟。
+  function isTapFixedBar(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    let node = el;
+    const viewport = Number(window.innerHeight) || 0;
+    while (node && node.nodeType === 1) {
+      const style = tapStyleOf(node);
+      // 向上遍历时若先遇到可滚动容器，说明元素位于固定侧栏/弹窗内部的滚动区，不能误判为固定栏。
+      if (isTapScrollContainer(node, style)) return false;
+      if (node.matches?.(tapFixedBarSelector)) return true;
+      const position = style && style.position;
+      if (position === 'fixed' || position === 'sticky') {
+        const rect = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+        const nearTop = rect ? Number(rect.top) <= 16 : false;
+        const nearBottom = rect && viewport ? Number(rect.bottom) >= viewport - 16 : false;
+        const barLike = /(topbar|top-bar|header|footer|bottom|composer|dock|toolbar|nav|actions)/i.test(String(node.className || ''));
+        if (barLike || nearTop || nearBottom) return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  // 判断元素是否位于可滚动区域（含整页滚动）；触屏滑屏时据此启用意图延迟。
+  function isTapScrollable(el) {
+    let node = el && el.parentElement;
+    while (node && node.nodeType === 1 && node !== document.body && node !== document.documentElement) {
+      if (isTapScrollContainer(node, tapStyleOf(node))) return true;
+      node = node.parentElement;
+    }
+    const docEl = document.documentElement;
+    const body = document.body;
+    const viewport = Number(window.innerHeight) || 0;
+    if (docEl && Number(docEl.scrollHeight) > Math.max(Number(docEl.clientHeight) || 0, viewport) + 1) return true;
+    if (body && Number(body.scrollHeight) > Math.max(Number(body.clientHeight) || 0, viewport) + 1) return true;
+    return false;
   }
 
   function installTapFeedback() {
     // 操作反馈样式不能依赖 PointerEvent 能力，旧浏览器也要有转圈与完成态。
     installTapFeedbackStyle();
     if (!document.addEventListener || typeof window.PointerEvent === 'undefined') return;
+
     document.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || event.isPrimary === false) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      if (event.isPrimary === false) return;
       const el = tapTarget(event.target);
       if (!el) return;
-      releaseTap(event, true);
-      const old = tapTimers.get(el);
-      if (old) clearLater(old);
-      el.classList.add('mc-tap-active');
-      activeTaps.set(event.pointerId, el);
+      const previous = activeTaps.get(event.pointerId);
+      if (previous) clearTapState(previous);
+      const info = classifyTap(el);
+      const pointerType = event.pointerType || 'mouse';
+      const isTouchLike = pointerType === 'touch' || pointerType === 'pen';
+      // 触屏/手写笔：表面卡片与不在固定栏内的小控件一律走 65ms 意图延迟；
+      // 仅真实小控件且确实位于固定/吸顶栏（非滚动区内）才零延迟激活。
+      const delayed = isTouchLike && (info.kind === 'surface' || !isTapFixedBar(el));
+      const state = {
+        pointerId: event.pointerId,
+        el,
+        kind: info.kind,
+        compact: info.compact,
+        delayed,
+        active: false,
+        cancelled: false,
+        startX: Number(event.clientX) || 0,
+        startY: Number(event.clientY) || 0,
+        intentTimer: 0,
+      };
+      activeTaps.set(event.pointerId, state);
+      clearTapTimer(el);
+      if (!delayed) {
+        // 桌面鼠标与固定栏/输入区小按钮：零延迟即刻激活。
+        state.active = true;
+        addTapClasses(el, info.kind, info.compact);
+        return;
+      }
+      // 触屏滚动区：先不闪，65ms 内确认点击意图后才激活，滑屏全程零闪烁。
+      state.intentTimer = later(() => {
+        state.intentTimer = 0;
+        if (state.cancelled || activeTaps.get(state.pointerId) !== state) return;
+        state.active = true;
+        addTapClasses(state.el, state.kind, state.compact);
+      }, TAP_INTENT_MS);
     }, { passive: true, capture: true });
-    document.addEventListener('pointerup', (event) => releaseTap(event), { passive: true, capture: true });
-    document.addEventListener('pointercancel', (event) => releaseTap(event, true), { passive: true, capture: true });
-    document.addEventListener('lostpointercapture', (event) => releaseTap(event), { passive: true, capture: true });
+
+    document.addEventListener('pointermove', (event) => {
+      const state = activeTaps.get(event.pointerId);
+      if (!state || !state.delayed) return;
+      const dx = (Number(event.clientX) || 0) - state.startX;
+      const dy = (Number(event.clientY) || 0) - state.startY;
+      if (dx * dx + dy * dy > TAP_MOVE_LIMIT * TAP_MOVE_LIMIT) clearTapState(state);
+    }, { passive: true, capture: true });
+
+    document.addEventListener('pointerup', (event) => {
+      const state = activeTaps.get(event.pointerId);
+      if (!state) return;
+      if (activeTaps.get(event.pointerId) === state) activeTaps.delete(event.pointerId);
+      if (state.intentTimer) { clearLater(state.intentTimer); state.intentTimer = 0; }
+      if (state.cancelled) return;
+      const dx = (Number(event.clientX) || 0) - state.startX;
+      const dy = (Number(event.clientY) || 0) - state.startY;
+      const moved = dx * dx + dy * dy > TAP_MOVE_LIMIT * TAP_MOVE_LIMIT;
+      if (state.delayed && !state.active) {
+        if (moved) { clearTapState(state); return; }
+        // 快速轻点（<65ms 且位移 <=8px）：抬手时补闪 75ms 瞬态反馈后移除。
+        addTapClasses(state.el, state.kind, state.compact);
+        scheduleTapRelease(state.el, TAP_QUICK_FLASH_MS);
+        return;
+      }
+      if (moved && !state.active) { clearTapState(state); return; }
+      // 已激活后抬手 45ms 移除，不再硬留 110ms 发粘。
+      scheduleTapRelease(state.el, TAP_RELEASE_MS);
+    }, { passive: true, capture: true });
+
+    const cancelEvent = (event) => {
+      const state = activeTaps.get(event.pointerId);
+      if (state) clearTapState(state);
+    };
+    document.addEventListener('pointercancel', cancelEvent, { passive: true, capture: true });
+    document.addEventListener('lostpointercapture', cancelEvent, { passive: true, capture: true });
     document.addEventListener('pointerleave', (event) => {
-      const el = tapTarget(event.target);
+      const state = activeTaps.get(event.pointerId);
+      if (!state || state.delayed) return;
       // 在卡片内部子节点间移动会触发子节点的 leave，不能提前结束整张卡片的按压。
-      if (!el || (event.relatedTarget && el.contains(event.relatedTarget))) return;
-      releaseTap(event);
+      if (event.relatedTarget && state.el.contains && state.el.contains(event.relatedTarget)) return;
+      if (activeTaps.get(event.pointerId) === state) activeTaps.delete(event.pointerId);
+      if (state.intentTimer) { clearLater(state.intentTimer); state.intentTimer = 0; }
+      scheduleTapRelease(state.el, TAP_RELEASE_MS);
     }, { passive: true, capture: true });
+
+    // 捕获阶段监听任意滚动：滚动一开始立即取消所有延迟中的触屏按压，滑屏全程零闪烁。
+    document.addEventListener('scroll', () => {
+      for (const state of Array.from(activeTaps.values())) {
+        if (state.delayed) clearTapState(state);
+      }
+    }, { passive: true, capture: true });
+
     const releaseAll = () => {
-      for (const pointerId of Array.from(activeTaps.keys())) releaseTap({ pointerId }, true);
+      for (const state of Array.from(activeTaps.values())) clearTapState(state);
+      for (const el of Array.from(tapLit)) {
+        clearTapTimer(el);
+        removeTapClasses(el);
+      }
     };
     window.addEventListener('blur', releaseAll, { passive: true });
     document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); }, { passive: true });
@@ -965,7 +1548,14 @@ function initMotionCraft() {
       numberFrames.delete(el);
       activeNumbers.delete(el);
     }
-    for (const id of Array.from(activeTaps.keys())) releaseTap({ pointerId: id }, true);
+    for (const id of Array.from(activeTaps.keys())) {
+      const state = activeTaps.get(id);
+      if (state) clearTapState(state);
+    }
+    for (const el of Array.from(tapLit)) {
+      clearTapTimer(el);
+      removeTapClasses(el);
+    }
     for (const el of document.querySelectorAll('.mc-chip-pop')) {
       const cleanup = chipPopCleanups.get(el);
       if (cleanup) cleanup();
@@ -975,8 +1565,8 @@ function initMotionCraft() {
     if (syncRaf) { cancelFrame(syncRaf); syncRaf = 0; }
     if (syncTimer) { window.clearTimeout(syncTimer); syncTimer = 0; }
     for (const state of Array.from(flipStates)) cleanupFlip(state);
-    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok,.mc-copy-done,.mc-copy-flash,.mc-shake,.mc-theme-spin,.mc-spin-once,.mc-pane-in,.mc-backdrop-in,.mc-overlay-in,.mc-fold-open,.mc-tap-active')) {
-      el.classList.remove('mc-code-copied', 'mc-copy-ok', 'mc-copy-done', 'mc-copy-flash', 'mc-shake', 'mc-theme-spin', 'mc-spin-once', 'mc-pane-in', 'mc-backdrop-in', 'mc-overlay-in', 'mc-fold-open', 'mc-tap-active');
+    for (const el of document.querySelectorAll('.mc-code-copied,.mc-copy-ok,.mc-copy-done,.mc-copy-flash,.mc-shake,.mc-theme-spin,.mc-spin-once,.mc-pane-in,.mc-backdrop-in,.mc-overlay-in,.mc-fold-open,.mc-tap-control,.mc-tap-compact,.mc-tap-surface')) {
+      el.classList.remove('mc-code-copied', 'mc-copy-ok', 'mc-copy-done', 'mc-copy-flash', 'mc-shake', 'mc-theme-spin', 'mc-spin-once', 'mc-pane-in', 'mc-backdrop-in', 'mc-overlay-in', 'mc-fold-open', 'mc-tap-control', 'mc-tap-compact', 'mc-tap-surface');
     }
     root.classList.add('mc-paused');
     // 暂停时滑块仍落到当前终值，恢复后不会从半帧位置继续。
@@ -1070,10 +1660,11 @@ function initMotionCraft() {
     installCopyFeedback();
     installTapFeedback();
     installDetails();
+    installCustomSelects();
     window.TailMotion = {
       animateNumber, syncSliders, flashCopied, pulseCheck, markCopySuccess,
       shake, captureFlip, playFlip, spinIcon, onSheetStateChange,
-      isReducedMotion, __motionCraftReady: true,
+      syncCustomSelects, isReducedMotion, __motionCraftReady: true,
     };
     if (document.hidden || isReducedMotion()) finishAnimations();
     scheduleDeferredMotionBoot();

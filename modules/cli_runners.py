@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 try:
     import pwd
@@ -33,7 +34,10 @@ from . import cli_discovery as cd, mcp_skills_hub as msh
 from . import local_media
 from . import gateway_bridge as gb
 from . import compaction_reader, host_metrics, inbox_core, interactive_questions, memory_core, slash_commands, subagent_questions
-from .agy_acp_server import agy_upstream_efforts
+from .agy_acp_server import agy_upstream_efforts, run_agy_acp_server
+
+# 保留原始引用，用于识别外部 monkeypatch cli_runners.run_agy_acp_server 的兼容路径。
+_ORIGINAL_AGY_RUN_ACP_SERVER = run_agy_acp_server
 from .config import ENGINE_SPECS, HOME_DIR, ensure_workspace, is_workbuddy_engine, workbuddy_engine_site
 from .context_bridge import TurnContextPlan, prepare_turn_context, apply_checkpoint
 from .attachments import acquire_upload_dirs, release_upload_dirs
@@ -1020,6 +1024,7 @@ class StreamTurnAccumulator:
         self._cli_step_usage_seen: list[tuple[int, int]] = []
         self._cli_messages = {}
         self._agy_usage_steps = {}
+        self._agy_usage_anon_seq = 0
         self._agy_cache_reported = False
         self._last_step = self.started_mono
         self.engine = engine
@@ -1238,11 +1243,40 @@ class StreamTurnAccumulator:
             return await asyncio.to_thread(self._enrich_agy_snapshot_from_native)
         return False
 
+    @staticmethod
+    def _agy_usage_int(value):
+        """把上游用量字段解析为非负整数；排除 bool、负数、非整数浮点与脏字符串。"""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value if value >= 0 else None
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer() or value < 0:
+                return None
+            return int(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if text.isdigit():
+                return int(text)
+        return None
+
     def _agy_usage(self, usage, index, summary=False):
-        fields = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'total_tokens')
-        values = {key: max(0, int(usage[key])) for key in fields if str(usage.get(key, '')).isdigit()}
-        if not values:
+        if not isinstance(usage, dict):
             return
+        fields = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'total_tokens')
+        values = {}
+        for key in fields:
+            parsed = self._agy_usage_int(usage.get(key))
+            if parsed is not None:
+                values[key] = parsed
+        # 仅回执 totalTokens 而缺少任何分项时无法拆分输入/输出，不能写入全 0 的伪精确步。
+        if not any(key in values for key in
+                   ('input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens')):
+            return
+        # 无 step_index 的单步事件不能共用 None 键，避免不同步骤的 previous 快照互相污染放大。
+        if index is None and not summary:
+            index = ('agy-usage-anonymous', self._agy_usage_anon_seq)
+            self._agy_usage_anon_seq += 1
         previous = self._agy_usage_steps.get(index)
         snapshot = {**(previous[0] if previous and not summary else {}), **values}
         cache = snapshot.get('cache_read_tokens', 0)
@@ -1425,10 +1459,8 @@ class StreamTurnAccumulator:
             elif self.workbuddy_rate_tag:
                 metrics['workbuddy_rate_tag'] = self.workbuddy_rate_tag
             if effective_site == 'International' or self.engine == 'workbuddy_intl':
-                # 国际站按周期额度计费；不把整站误标为免费，仅透传模型实际倍率与 0× 限免标记。
+                # 国际站按周期额度计费；保留真实 token 与成本估算，仅透传模型实际倍率与 0× 限免标记。
                 metrics.pop('workbuddy_credits', None)
-                metrics['cost_usd'] = 0.0
-                metrics['cost_known'] = False
             elif self.workbuddy_credits is not None:
                 metrics['workbuddy_credits'] = self.workbuddy_credits
         if self.effort_adjustment:
@@ -2986,6 +3018,13 @@ class ThreadRunManager:
 
     def unsubscribe_global(self, queue):
         self._global_subscribers.discard(queue)
+
+    def _broadcast_usage_updated(self):
+        """非阻塞广播用量更新；前端或测试替身异常绝不影响主流程。"""
+        try:
+            self.broadcast_global({'type': 'usage_updated'})
+        except Exception:
+            pass
 
     def broadcast_global(self, event):
         etype = event.get('type')
@@ -4874,28 +4913,38 @@ class ThreadRunManager:
                 return acc, 1, stopped
             budget_guard = LiveBudgetGuard(self.db, billing_provider['id'], exclude_message_id=assistant_msg_id)
         billed = None
+        last_live_usage_flush = 0.0
+        live_usage_flush_interval = 1.0
 
         def persist_live_usage():
-            nonlocal billed
-            if not billing_provider:
-                return
+            nonlocal billed, last_live_usage_flush
             effective_model = raw_model or model or acc.detected_model
             counts = (acc.input_tokens, acc.cached_tokens, acc.output_tokens, acc.reasoning_tokens, acc.cost_usd)
             signature = (*counts, effective_model)
             if not any(counts) or signature == billed:
                 return
-            # 基于内存基准 + 本轮增量 O(1) 判断预算，杜绝流式阶段在事件循环线程全库扫描。
+            now_m = time.monotonic()
+            # 首次立即落库，后续按节流间隔合并；订阅制渠道同样实时更新消息表用量。
+            if billed is not None and now_m - last_live_usage_flush < live_usage_flush_interval:
+                return
+            # 预算检查仍只作用于有计费渠道的轮次，订阅制渠道不做网关扣减。
             stopped = budget_guard.check(acc=acc, model=effective_model) if budget_guard is not None else ''
             if assistant_msg_id is not None:
+                multiplier = (billing_provider['cost_multiplier'] if billing_provider
+                              else getattr(acc, 'gateway_multiplier', 1.0))
                 stage = acc.build_telemetry(model=effective_model, user_prompt='', final_prompt='', duration_ms=0,
-                                            multiplier=billing_provider['cost_multiplier'])
+                                            multiplier=multiplier)
                 fields = {key: stage[key] for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'reasoning_tokens', 'cost_usd')}
                 fields['stage_metrics'] = stage
+                if acc.context_window:
+                    fields['context_window'] = acc.context_window
                 self.db.update_message_progress(assistant_msg_id, thread_id=thread_id,
                                                 model=model or effective_model, **fields)
                 if budget_guard is not None:
                     budget_guard.mark_own_write()
+                self._broadcast_usage_updated()
             billed = signature
+            last_live_usage_flush = now_m
             if stopped:
                 acc.provider_budget_stopped = True
                 raise ProviderBudgetStopped(stopped)
@@ -4993,7 +5042,6 @@ class ThreadRunManager:
             _apply_agy_auto_compact_env(base_env, self.db, effective_model)
         home_path = Path(base_env["HOME"])
 
-        last_flush = time.monotonic()
         last_stage_db_flush = 0.0
 
         def _streaming_db_stage_metrics(now_m: float):
@@ -5014,25 +5062,59 @@ class ThreadRunManager:
                 metrics = {**metrics, 'account_switches': list(account_switches)}
             return metrics
 
+        # 常规文本增长落盘节流间隔（秒）：适度放宽以减少全量序列化与 WAL 写放大。
+        stream_flush_interval = 1.0
+        last_db_flush = time.monotonic()
+        last_db_content: str | None = None
+        last_db_thinking: str | None = None
+        last_db_tools_sig: tuple[Any, ...] | None = None
+        last_db_state_sig: tuple[Any, ...] | None = None
+        last_db_errors = -1
+
+        def _flush_stream_progress(now_m: float, *, force: bool = False) -> None:
+            nonlocal last_db_flush, last_db_content, last_db_thinking
+            nonlocal last_db_tools_sig, last_db_state_sig, last_db_errors
+            if assistant_msg_id is None:
+                return
+            tools_sig = _tools_signature(acc.tool_events)
+            state_sig = (
+                acc.current_phase(),
+                tuple((item.get('id'), item.get('status')) for item in acc.tool_events),
+                len(acc.errors),
+            )
+            error_count = len(acc.errors)
+            # 内容、思考、工具、错误与阶段签名完全一致时跳过无意义的全量序列化与重复落盘。
+            if (acc.content == last_db_content and acc.thinking == last_db_thinking
+                    and tools_sig == last_db_tools_sig and error_count == last_db_errors
+                    and state_sig == last_db_state_sig):
+                return
+            # 工具状态变化、关键阶段切换、收到错误或终态强制立即落盘，常规文本增长按节流间隔落盘。
+            state_changed = state_sig != last_db_state_sig
+            if not force and not state_changed and now_m - last_db_flush < stream_flush_interval:
+                return
+            last_db_flush = now_m
+            last_db_content = acc.content
+            last_db_thinking = acc.thinking
+            last_db_tools_sig = tools_sig
+            last_db_state_sig = state_sig
+            last_db_errors = error_count
+            stage_metrics = _streaming_db_stage_metrics(now_m)
+            self.db.update_message_progress(
+                assistant_msg_id,
+                thread_id=thread_id,
+                content=acc.content,
+                thinking=acc.thinking,
+                tool_events=acc.tool_events,
+                exit_ip=exit_ip,
+                **({'stage_metrics': stage_metrics} if stage_metrics is not None else {}),
+            )
+            if budget_guard is not None:
+                budget_guard.mark_own_write()
+
         def _on_progress() -> None:
-            nonlocal last_flush
             persist_live_usage()
             progress()
-            now_m = time.monotonic()
-            if assistant_msg_id is not None and now_m - last_flush >= 0.45:
-                last_flush = now_m
-                stage_metrics = _streaming_db_stage_metrics(now_m)
-                self.db.update_message_progress(
-                    assistant_msg_id,
-                    thread_id=thread_id,
-                    content=acc.content,
-                    thinking=acc.thinking,
-                    tool_events=acc.tool_events,
-                    exit_ip=exit_ip,
-                    **({'stage_metrics': stage_metrics} if stage_metrics is not None else {}),
-                )
-                if budget_guard is not None:
-                    budget_guard.mark_own_write()
+            _flush_stream_progress(time.monotonic())
 
         system_rules = ''
 
@@ -5175,6 +5257,8 @@ class ThreadRunManager:
                             if not acc.session_id and event.get('session_id'):
                                 acc.session_id = str(event['session_id'])
                         _on_progress()
+                    # 扩展引擎流结束前强制落盘，确保终态内容不因节流丢失。
+                    _flush_stream_progress(time.monotonic(), force=True)
                     return acc, rc, err
 
                 provider = _builtin_agent_provider(self.db)
@@ -5201,6 +5285,8 @@ class ThreadRunManager:
                     action_gate=(self._resolve_action_gate() if permission_mode == 'managed_auto' else None),
                     workspace_root=str(workspace_dir or ''),
                 )
+                # 内置 Agent 回合结束前强制落盘，确保终态内容完整。
+                _flush_stream_progress(time.monotonic(), force=True)
                 return acc, rc, err
             finally:
                 await unregister()
@@ -5213,6 +5299,7 @@ class ThreadRunManager:
                     acc.session_id, acc.content = await compact_codex_thread(binary=ENGINE_SPECS['codex']['binary'],
                         env=env, preexec=preexec, workspace=workspace_dir, session_id=resume_session_id, register=register,
                         on_status=lambda phase: self.report_compact_progress(thread_id, phase))
+                    _flush_stream_progress(time.monotonic(), force=True)
                     return acc, 0, ''
                 def register_native(proc):
                     register(proc)
@@ -5227,6 +5314,9 @@ class ThreadRunManager:
                 acp_args = dict(args, stop_event=stop_event)
                 adapter_id = pool_spec.adapter_id
                 run_fn = resolve_live_callable(pool_spec.run_fn)
+                if adapter_id == 'agy-acp' and run_agy_acp_server is not _ORIGINAL_AGY_RUN_ACP_SERVER:
+                    # 兼容测试或旧调用方 monkeypatch cli_runners.run_agy_acp_server 的入口。
+                    run_fn = run_agy_acp_server
                 # 注册表提供统一运行入口；分派表只适配各适配器特有的参数。
                 pool_dispatch = {
                     'app-server': lambda: run_fn(
@@ -5257,7 +5347,10 @@ class ThreadRunManager:
                 }
                 handshake_error = _pool_handshake_error(adapter_id)
                 try:
-                    return await pool_dispatch[adapter_id]()
+                    result = await pool_dispatch[adapter_id]()
+                    # 常驻池回合结束前强制落盘，确保终态内容完整。
+                    _flush_stream_progress(time.monotonic(), force=True)
+                    return result
                 except Exception as exc:
                     if handshake_error is None or not isinstance(exc, handshake_error):
                         raise
@@ -5270,6 +5363,7 @@ class ThreadRunManager:
                             on_steer=closed_control.on_steer,
                             on_question=closed_control.on_question)
             except ProviderBudgetStopped as exc:
+                _flush_stream_progress(time.monotonic(), force=True)
                 return acc, 1, str(exc)
             finally:
                 await unregister()
@@ -5362,10 +5456,7 @@ class ThreadRunManager:
             finally:
                 proc.stdin.close()
 
-        last_db_flush = time.monotonic()
-
         async def read_stdout() -> None:
-            nonlocal last_db_flush
             assert proc.stdout is not None
             while True:
                 raw = await proc.stdout.readline()
@@ -5377,21 +5468,7 @@ class ThreadRunManager:
                     if 'usage' in changed:
                         persist_live_usage()
                     progress()
-                    now_m = time.monotonic()
-                    if assistant_msg_id is not None and now_m - last_db_flush >= 0.45:
-                        last_db_flush = now_m
-                        stage_metrics = _streaming_db_stage_metrics(now_m)
-                        self.db.update_message_progress(
-                            assistant_msg_id,
-                            thread_id=thread_id,
-                            content=acc.content,
-                            thinking=acc.thinking,
-                            tool_events=acc.tool_events,
-                            exit_ip=exit_ip,
-                            **({'stage_metrics': stage_metrics} if stage_metrics is not None else {}),
-                        )
-                        if budget_guard is not None:
-                            budget_guard.mark_own_write()
+                    _flush_stream_progress(time.monotonic())
 
         async def read_stderr() -> None:
             assert proc.stderr is not None
@@ -5495,6 +5572,8 @@ class ThreadRunManager:
             path = wb.transcript(home_path, workspace_dir, acc.session_id)
             acc.workbuddy_credits = await asyncio.to_thread(wb.turn_credits, path,
                 wb_mark if acc.session_id == resume_session_id else None, wb_start)
+        # 单次 CLI 回合结束前强制落盘，确保终态内容不因节流丢失。
+        _flush_stream_progress(time.monotonic(), force=True)
         return acc, int(rc or 0), "".join(stderr_chunks).strip()
 
     async def _run_turn_task(
@@ -6394,6 +6473,10 @@ class ThreadRunManager:
                 global_state = dict(fresh)
                 global_state.pop('pending_question', None)
                 self.broadcast_global(dict(type='thread_state', thread=global_state, finished_status=final_status))
+                # 终态用量已落库后广播，驱动跨端用量面板刷新；无真实用量时不制造噪音。
+                if any((acc.input_tokens, acc.cached_tokens, acc.output_tokens,
+                        acc.reasoning_tokens, acc.cost_usd)):
+                    self._broadcast_usage_updated()
                 # 消息与会话状态落库后再发推送，异常不得打断标题生成、回调或队列续跑。
                 if (not suppress_push and self.push_hub is not None
                         and final_status in ('done', 'error', 'interrupted', 'failed')):

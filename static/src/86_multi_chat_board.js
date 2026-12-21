@@ -172,8 +172,21 @@
 
   /* ==================== 视图骨架 ==================== */
 
-  // 视觉样式统一由 static/app.css 提供，脚本不再注入任何内联样式标签，
-  // 避免晚于样式表加载的内联规则覆盖主题变量与组件外观。
+  // 视觉样式统一由 static/app.css 提供；这里仅补充并排输入框的智能分端字号，
+  // 桌面 13px、非苹果触屏 13.5px、仅苹果触屏 16px 防 Safari 自动放大。
+  const INPUT_STYLE_ID = 'mcb-input-adaptive-style';
+  function ensureInputStyle() {
+    if (typeof document === 'undefined' || !document) return;
+    if (document.getElementById(INPUT_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = INPUT_STYLE_ID;
+    style.textContent = `
+#multiChatBoard .mcb-input,.mcb-input{font-size:13px}
+@media (pointer:coarse){:root:not(.is-apple-touch) #multiChatBoard .mcb-input,:root:not(.is-apple-touch) .mcb-input{font-size:13.5px}}
+:root.is-apple-touch #multiChatBoard .mcb-input,:root.is-apple-touch .mcb-input{font-size:16px}
+`;
+    (document.head || document.documentElement).appendChild(style);
+  }
   const TOOLBAR = [
     '<header class="mcb-bar">',
     '<div class="mcb-bar-left">',
@@ -205,6 +218,7 @@
   function mount() {
     if (typeof document === 'undefined' || !document) return null;
     if (board.el && board.mounted) return board.el;
+    ensureInputStyle();
     let el = document.getElementById('multiChatBoard');
     if (!el) {
       const stage = document.getElementById('mainStage') || document.body || document.documentElement;
@@ -447,7 +461,7 @@
       '</div>',
       '<div class="mcb-body"><div class="mcb-wait">加载中…</div></div>',
       '<div class="mcb-foot"><div class="mcb-composer">',
-      '<textarea class="mcb-input" rows="1" style="font-size:16px" placeholder="输入消息…"></textarea>',
+      '<textarea class="mcb-input" rows="1" placeholder="输入消息…"></textarea>',
       '<div class="mcb-composer-acts">',
       '<button type="button" class="mcb-stop" title="停止生成" aria-label="停止生成" hidden>' + svgIcon('stop') + '</button>',
       '<button type="button" class="mcb-send" title="发送" aria-label="发送">' + svgIcon('send') + '</button>',

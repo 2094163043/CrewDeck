@@ -1997,9 +1997,9 @@
       <div class="provider-dual-body" style="${providerDualGridStyle()}">
         <section class="provider-model-list" aria-label="模型目录" style="min-width:0;border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:9px">
           <div class="provider-model-list-head"><strong>模型目录</strong><span class="quota-note" data-provider-model-count>${models.length} 个模型</span></div>
-          <input type="search" class="clean-input" data-provider-model-search placeholder="搜索模型 ID…" autocomplete="off" aria-label="搜索模型 ID" style="font-size:16px" />
+          <input type="search" class="clean-input" data-provider-model-search placeholder="搜索模型 ID…" autocomplete="off" aria-label="搜索模型 ID" />
           <div class="provider-model-list-rows" data-provider-model-rows style="display:grid;gap:7px;max-height:330px;overflow-y:auto">${providerDualModelRowsHtml(draft)}</div>
-          <div class="provider-model-append" style="display:flex;gap:7px;flex-wrap:wrap"><input class="clean-input mono" data-provider-model-add placeholder="手动追加模型 ID" autocomplete="off" style="flex:1;min-width:140px;font-size:16px" /><button type="button" class="soft-btn is-sm" data-provider-model-add-btn>追加</button></div>
+          <div class="provider-model-append" style="display:flex;gap:7px;flex-wrap:wrap"><input class="clean-input mono" data-provider-model-add placeholder="手动追加模型 ID" autocomplete="off" style="flex:1;min-width:140px" /><button type="button" class="soft-btn is-sm" data-provider-model-add-btn>追加</button></div>
         </section>
         <section class="provider-model-params" data-provider-model-params aria-label="模型参数" style="min-width:0;border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:12px">${providerDualParamsHtml(draft)}</section>
       </div>
@@ -6094,9 +6094,10 @@
   // 预取会话详情：空闲模式低优先级跳过运行中会话；交互模式高优先级支持运行中会话并复用在途/短时槽
   function prefetchDetail(id, pc, opts = {}) {
     const interactive = Boolean(opts && opts.interactive);
+    const allowDataSaver = Boolean(opts && opts.allowDataSaver);
     const path = (pc ? '/api/pc/sessions/' : '/api/threads/') + encodeURIComponent(id);
     const row = (pc ? state.pcSessions : state.threads).find(item => item.id === id);
-    if (!row || !visiblePage() || !isDetailUnlocked() || navigator.connection?.saveData) return null;
+    if (!row || !visiblePage() || !isDetailUnlocked() || (!allowDataSaver && navigator.connection?.saveData)) return null;
     // 预分配编号尚未落库，任何详情预取都会得到 404。
     if (row.optimistic || state.pendingNewThreads?.has(id)) return null;
     if (!interactive && row.running) return null;
@@ -6135,20 +6136,29 @@
   function rememberOpen(id,pc){
     try{localStorage.setItem(lastOpenKey,JSON.stringify({id,pc}));}catch(_){}
   }
-  // 空闲期批量预热：除上次打开会话外，预取侧栏顶部前 6 个非运行中云端会话（置顶优先，并发上限 2）
+  // 弱网/省流量时后台预热条数自适应缩减，避免空闲预取占用首屏带宽。
+  function idleWarmupLimit() {
+    const conn = typeof navigator !== 'undefined' ? (navigator.connection || navigator.mozConnection || navigator.webkitConnection) : null;
+    if (!conn) return IDLE_WARMUP_LIMIT;
+    const type = String(conn.effectiveType || '').toLowerCase();
+    const slow = Boolean(conn.saveData) || type === 'slow-2g' || type === '2g' || type === '3g' || /(?:^|-)2g$/.test(type) || /(?:^|-)3g$/.test(type);
+    return slow ? Math.min(IDLE_WARMUP_LIMIT, 2) : IDLE_WARMUP_LIMIT;
+  }
+  // 空闲期批量预热：除上次打开会话外，预取侧栏顶部非运行中云端会话（置顶优先，并发上限 2）
   function scheduleIdleDetail() {
     cancelIdleWarmup();
     const token = idleWarmupToken;
     const startNav = navigation;
     const canRun = () =>
       token === idleWarmupToken && navigation === startNav && !sending &&
-      visiblePage() && isDetailUnlocked() && !navigator.connection?.saveData;
+      visiblePage() && isDetailUnlocked();
     const work = async () => {
       idleWarmupIdleId = null;
       idleWarmupTimer = null;
       if (!canRun()) return;
       // 等待正在进行的 IDB 水合完成后再判断缓存命中，避免重复发起空闲预取
       if (hydratePromise) { await hydratePromise; if (!canRun()) return; }
+      const warmupLimit = idleWarmupLimit();
       const queue = [];
       const seen = new Set();
       const pushTask = (id, pc) => {
@@ -6166,7 +6176,7 @@
           pushTask(last.id, last.pc);
         }
       } catch (_) {}
-      // 遵循 state.threads 原有顺序，将置顶非运行中云端会话排在前面，取前 6 个跳过已缓存项
+      // 遵循 state.threads 原有顺序，将置顶非运行中云端会话排在前面，按网络状况跳过已缓存项
       const threads = Array.isArray(state.threads) ? state.threads : [];
       const pinned = [], normal = [];
       for (const t of threads) {
@@ -6174,7 +6184,7 @@
         if (typeof isThreadArchived === 'function' && isThreadArchived(t.id)) continue;
         (t.pinned ? pinned : normal).push(t);
       }
-      for (const t of [...pinned, ...normal].slice(0, IDLE_WARMUP_LIMIT)) {
+      for (const t of [...pinned, ...normal].slice(0, warmupLimit)) {
         pushTask(t.id, false);
       }
       if (!queue.length) return;
@@ -6183,15 +6193,32 @@
         while (cursor < queue.length) {
           if (!canRun()) return;
           const item = queue[cursor++];
-          const pending = prefetchDetail(item.id, item.pc, { interactive: false });
+          const pending = prefetchDetail(item.id, item.pc, { interactive: false, allowDataSaver: true });
           if (pending) await pending;
         }
       };
       const workers = Math.min(IDLE_WARMUP_CONCURRENCY, queue.length);
       for (let i = 0; i < workers; i++) void runWorker();
     };
-    if (window.requestIdleCallback) idleWarmupIdleId = window.requestIdleCallback(work, { timeout: 1000 });
-    else idleWarmupTimer = setTimeout(work, 180);
+    const startWarmup = () => {
+      if (token !== idleWarmupToken) return;
+      if (window.requestIdleCallback) idleWarmupIdleId = window.requestIdleCallback(work, { timeout: 1200 });
+      else idleWarmupTimer = setTimeout(work, 240);
+    };
+    // 等首屏布局与贴底稳定（连续两帧且文档加载完成）后再进入空闲预热，避免与首帧渲染抢占主线程。
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (token !== idleWarmupToken) return;
+        requestAnimationFrame(() => {
+          if (token !== idleWarmupToken) return;
+          if (typeof document !== 'undefined' && document.readyState !== 'complete' && typeof window.addEventListener === 'function') {
+            window.addEventListener('load', () => { if (token === idleWarmupToken) startWarmup(); }, { once: true });
+            return;
+          }
+          startWarmup();
+        });
+      });
+    } else startWarmup();
   }
   function syncSelectedRow(){
     const box=$('threadList');if(!box)return false;

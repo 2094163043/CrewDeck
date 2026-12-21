@@ -1,6 +1,8 @@
 """云端待办按末条消息归类，已读与已处理互不替代。"""
+import copy
 import json
 import re
+import threading
 import time
 
 KINDS = ('needs_confirm', 'interrupted', 'unread_done')
@@ -471,18 +473,70 @@ def decorate(db, threads, *, last_messages=None):
     return threads
 
 
+# 收件箱摘要进程内缓存：以会话列表 revision 与运行态签名共同作为键，避免重复全量扫描。
+_INBOX_SUMMARY_CACHE: dict[tuple, tuple[object, dict]] = {}
+_INBOX_SUMMARY_CACHE_LOCK = threading.Lock()
+_INBOX_SUMMARY_CACHE_MAX = 16
+
+
+def _inbox_summary_revision(db):
+    """读取会话列表版本号；兼容 threads_revision / list_revision 两种命名。"""
+    for name in ('threads_revision', 'list_revision'):
+        fn = getattr(db, name, None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+    return None
+
+
+def _runner_running_signature(runner):
+    """提取运行态轻量签名，避免运行中会话状态变化命中旧缓存。"""
+    active_ids = getattr(runner, 'active_thread_ids', None)
+    if callable(active_ids):
+        try:
+            return tuple(sorted(str(tid) for tid in (active_ids() or ())))
+        except Exception:
+            return None
+    return None
+
+
 def build_inbox_summary(db, runner, limit=120):
+    revision = _inbox_summary_revision(db)
+    cache_key = None
+    if revision is not None:
+        try:
+            cache_key = (id(db), revision, limit, id(runner), _runner_running_signature(runner))
+            hash(cache_key)
+        except TypeError:
+            cache_key = (id(db), repr(revision), limit, id(runner), _runner_running_signature(runner))
+        with _INBOX_SUMMARY_CACHE_LOCK:
+            cached = _INBOX_SUMMARY_CACHE.get(cache_key)
+            if cached is not None and cached[0] is db:
+                return copy.deepcopy(cached[1])
     threads = db.list_inbox_threads()
-    messages = db.list_threads_last_messages([row['id'] for row in threads])
+    running_ids = {row['id'] for row in threads if runner.is_running(row['id'])}
+    # 运行中的会话不会进入收件箱，跳过其末条消息查询以裁剪无谓回表。
+    pending_ids = [row['id'] for row in threads if row['id'] not in running_ids]
+    messages = db.list_threads_last_messages(pending_ids) if pending_ids else {}
     acks = read_acks(db)
     manual = read_manual_confirms(db)
     items = []
     for row in threads:
-        row['running'] = runner.is_running(row['id'])
+        row['running'] = row['id'] in running_ids
+        if row['running']:
+            continue
         item = classify_inbox_item(row, messages.get(row['id']), acks, manual)
         if item:
             items.append(item)
     items.sort(key=lambda item: (KINDS.index(item['kind']), -(item.get('updated_at') or 0)))
     counts = {kind: sum(item['kind'] == kind for item in items) for kind in KINDS}
-    return dict(items=items[:limit], counts=dict(all=len(items), **counts), acks=acks,
-                manual_confirms=manual, updated_at=time.time())
+    summary = dict(items=items[:limit], counts=dict(all=len(items), **counts), acks=acks,
+                   manual_confirms=manual, updated_at=time.time())
+    if cache_key is not None:
+        with _INBOX_SUMMARY_CACHE_LOCK:
+            if len(_INBOX_SUMMARY_CACHE) >= _INBOX_SUMMARY_CACHE_MAX and cache_key not in _INBOX_SUMMARY_CACHE:
+                _INBOX_SUMMARY_CACHE.pop(next(iter(_INBOX_SUMMARY_CACHE)))
+            _INBOX_SUMMARY_CACHE[cache_key] = (db, copy.deepcopy(summary))
+    return summary

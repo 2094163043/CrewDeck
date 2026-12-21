@@ -321,3 +321,116 @@ def test_watermark_detects_external_subagent_token_change(tmp_path):
         assert result['totals']['output_tokens'] == 300
     finally:
         db.close()
+
+
+def test_streaming_and_running_usage_follow_live_tokens_and_watermark(tmp_path):
+    """流式消息与运行中子代理 0 Token 排除，实时写入有效 Token 后立即计入并推进水位。"""
+    db = HubDatabase(tmp_path / 'live-stream.db')
+    try:
+        tid = db.create_thread('流式实时统计')['id']
+        mid = db.add_message(tid, 'assistant', '', engine='codex', model='gpt-5',
+                             status='streaming')['id']
+        run = db.create_subagent_run('run-live-stream', thread_id=tid, message_id=mid,
+                                     harness='codex', model='gpt-5', task='运行中')
+        initial = db.query_usage_analytics(7)
+        assert initial['totals']['turns'] == 0
+        assert initial['totals']['total_tokens'] == 0
+        assert db.query_account_model_usage(7) == []
+
+        # 流式正文刷新仍为 0 Token，不虚增轮次。
+        db.update_message_progress(mid, thread_id=tid, content='流式正文')
+        assert db.query_usage_analytics(7)['totals']['turns'] == 0
+
+        # 流式节流写入 Token 后立即计入，并推进用量版本。
+        rev = db.usage_revision()
+        db.update_message_progress(
+            mid, thread_id=tid, input_tokens=100, output_tokens=20, cost_usd=0.01)
+        assert db.usage_revision() != rev
+        live = db.query_usage_analytics(7)
+        assert live['totals']['turns'] == 1
+        assert live['totals']['total_tokens'] == 120
+        assert sum(row['calls'] for row in db.query_account_model_usage(7)) == 1
+
+        # 运行中子代理写入 Token 同样立即计入。
+        rev = db.usage_revision()
+        db.update_subagent_run(run['id'], input_tokens=200, output_tokens=40, cost_usd=0.02)
+        assert db.usage_revision() != rev
+        live = db.query_usage_analytics(7)
+        assert live['totals']['turns'] == 2
+        assert live['totals']['total_tokens'] == 360
+
+        # 跨槽外部 SQL 更新运行中子代理 Token，水位线必须变化并触发缓存失效。
+        rev = db.usage_revision()
+        with sqlite3.connect(str(db.db_path), timeout=10) as conn:
+            conn.execute(
+                "UPDATE subagent_runs SET input_tokens=300, output_tokens=60 WHERE id=?",
+                (run['id'],))
+            conn.commit()
+        assert db.usage_revision() != rev
+        refreshed = db.query_usage_analytics(7)
+        assert refreshed['totals']['total_tokens'] == 100 + 20 + 300 + 60
+
+        # 缓存命中保持原引用零拷贝返回，保障热路径性能与身份断言。
+        assert db.query_usage_analytics(7) is refreshed
+    finally:
+        db.close()
+
+
+def test_account_usage_filters_and_natural_day_window_match_main_stats(tmp_path):
+    """账号统计补齐 inherited/pc_imported 过滤与自然日零点窗口，并与主统计闭合。"""
+    db = HubDatabase(tmp_path / 'account-parity.db')
+    try:
+        tz = db_module._app_tz()
+        tid = db.create_thread('账号自然日')['id']
+        now_dt = datetime.datetime.now(tz)
+        today = now_dt.date()
+        yesterday_noon = _ts_at(tz, today - datetime.timedelta(days=1), 12, 0, 0)
+        _insert_message(db, tid, created_at=yesterday_noon, input_tokens=100, output_tokens=20,
+                        account_id='acct-window')
+        _insert_run(db, 'run-window', tid, created_at=yesterday_noon,
+                    input_tokens=200, output_tokens=40, account_id='acct-window')
+
+        # 位于“滚动 48h 窗口内、但早于自然日零点起点”的记录，按自然日口径必须排除。
+        today_start = datetime.datetime(today.year, today.month, today.day, tzinfo=tz)
+        natural_cutoff = (today_start - datetime.timedelta(days=1)).timestamp()
+        rolling_cutoff = time.time() - 2 * 86400.0
+        if rolling_cutoff < natural_cutoff:
+            stale_ts = (rolling_cutoff + natural_cutoff) / 2.0
+            _insert_message(db, tid, created_at=stale_ts, input_tokens=777, output_tokens=77,
+                            account_id='acct-stale')
+
+        # inherited 与 pc_imported 记录不得进入主统计或账号统计。
+        stage = ('{"account_id":"acct-hidden","billing_provider_id":"prov-opt",'
+                 '"billing_model":"gpt-5"}')
+        with sqlite3.connect(str(db.db_path), timeout=10) as conn:
+            conn.execute(
+                "INSERT INTO messages(thread_id, role, engine, model, content, status, "
+                "inherited, exit_id, input_tokens, cached_tokens, output_tokens, reasoning_tokens, "
+                "cost_usd, stage_metrics_json, created_at) "
+                "VALUES (?, 'assistant', 'codex', 'gpt-5', 'ok', 'done', 1, '', 500, 0, 50, 0, "
+                "0.5, ?, ?)",
+                (tid, stage, yesterday_noon),
+            )
+            conn.execute(
+                "INSERT INTO messages(thread_id, role, engine, model, content, status, "
+                "inherited, exit_id, input_tokens, cached_tokens, output_tokens, reasoning_tokens, "
+                "cost_usd, stage_metrics_json, created_at) "
+                "VALUES (?, 'assistant', 'codex', 'gpt-5', 'ok', 'done', 0, 'pc_imported', 600, 0, 60, 0, "
+                "0.6, ?, ?)",
+                (tid, stage, yesterday_noon),
+            )
+            conn.commit()
+
+        analytics = db.query_usage_analytics(2)
+        accounts = db.query_account_model_usage(2)
+        assert analytics['totals']['turns'] == 2
+        assert analytics['totals']['total_tokens'] == 360
+        assert sum(row['calls'] for row in accounts) == analytics['totals']['turns']
+        assert sum(row['total_tokens'] for row in accounts) == analytics['totals']['total_tokens']
+        assert all(row['account_id'] != 'acct-hidden' for row in accounts)
+        assert all(row['account_id'] != 'acct-stale' for row in accounts)
+        daily_accounts = [row for day in analytics['daily'] for row in day['by_account']]
+        assert sum(row['calls'] for row in daily_accounts) == analytics['totals']['turns']
+        assert sum(row['total_tokens'] for row in daily_accounts) == analytics['totals']['total_tokens']
+    finally:
+        db.close()
