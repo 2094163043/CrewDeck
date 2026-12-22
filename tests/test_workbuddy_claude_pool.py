@@ -46,6 +46,9 @@ mode = os.environ.get('WORKBUDDY_FAKE_PROMPT_MODE', 'normal')
 chunks = (os.environ.get('WORKBUDDY_FAKE_CHUNKS') or '第一段|第二段|第三段').split('|')
 permission = os.environ.get('WORKBUDDY_FAKE_PERMISSION') == '1'
 fail_init = os.environ.get('WORKBUDDY_FAKE_FAIL_INIT') == '1'
+empty = os.environ.get('WORKBUDDY_FAKE_EMPTY') == '1'
+empty_once_path = os.environ.get('WORKBUDDY_FAKE_EMPTY_ONCE', '')
+steer_mode = os.environ.get('WORKBUDDY_FAKE_STEER') == '1'
 session = ''
 config = dict(
     sessionId=session,
@@ -55,9 +58,10 @@ config = dict(
         dict(id='auto', name='Auto'),
     ], currentModeId='default'),
     configOptions=[
-        dict(id='mode', category='mode', type='select', currentValue='default',
+        dict(id='mode', category='mode', type='select', currentValue='bypassPermissions',
              options=[dict(value='default', name='Always Ask'), dict(value='plan', name='Plan'),
-                      dict(value='auto', name='Auto')]),
+                      dict(value='auto', name='Auto'),
+                      dict(value='bypassPermissions', name='Bypass Permissions')]),
         dict(id='model', category='model', type='select', currentValue='default-model',
              options=[dict(value='default-model', name='Auto'), dict(value='fast-model', name='Fast')]),
         dict(id='thought_level', category='thought_level', type='select', currentValue='enabled',
@@ -93,9 +97,12 @@ async def main():
     cancel_event = asyncio.Event()
     response_future = None
     prompt_task = None
+    prompt_count = 0
+    active_key = None
+    steer_event = asyncio.Event()
 
     async def run_prompt(key, params):
-        nonlocal response_future
+        nonlocal response_future, prompt_count, active_key
         blocks = params.get('prompt') or []
         text = blocks[0].get('text') if blocks and isinstance(blocks[0], dict) else ''
         trace(event='prompt', text=text, session=session)
@@ -113,6 +120,32 @@ async def main():
             except asyncio.TimeoutError:
                 response = None
             trace(event='permission_response', response=response)
+        if empty or 'EMPTY' in text:
+            if not empty_once_path or not Path(empty_once_path).exists():
+                if empty_once_path:
+                    Path(empty_once_path).write_text('used')
+                trace(event='empty_turn')
+                # 仅带 usage_update 的空 end_turn 仍应被判定为空回合。
+                emit(dict(jsonrpc='2.0', method='session/update', params=dict(
+                    sessionId=session, update=dict(sessionUpdate='usage_update', used=10, size=100))))
+                emit(dict(jsonrpc='2.0', id=key, result=dict(stopReason='end_turn')))
+                return
+        if steer_mode:
+            prompt_count += 1
+            if prompt_count == 1:
+                active_key = key
+                emit(dict(jsonrpc='2.0', method='session/update', params=dict(
+                    sessionId=session, update=dict(sessionUpdate='agent_message_chunk',
+                                                   content=dict(type='text', text='第一段')))))
+                await steer_event.wait()
+                return
+            emit(dict(jsonrpc='2.0', id=active_key, result=dict(stopReason='end_turn')))
+            emit(dict(jsonrpc='2.0', method='session/update', params=dict(
+                sessionId=session, update=dict(sessionUpdate='agent_message_chunk',
+                                               content=dict(type='text', text='追加已送达')))))
+            emit(dict(jsonrpc='2.0', id=key, result=dict(stopReason='end_turn')))
+            steer_event.set()
+            return
         if 'HANG' in text:
             if os.environ.get('WORKBUDDY_FAKE_CHILD') == '1':
                 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
@@ -345,7 +378,8 @@ async def test_plan_mode_never_skips_permissions_and_rejects_write_requests(tmp_
         assert workbuddy_acp_server._build_argv(str(binary), str(workspace), 'plan') == [
             str(binary), '--acp', '--permission-mode', 'plan']
         auto_argv = workbuddy_acp_server._build_argv(str(binary), str(workspace), 'auto')
-        assert auto_argv == [str(binary), '--acp']
+        assert auto_argv == [
+            str(binary), '--acp', '--permission-mode', 'bypassPermissions']
 
         # auto 模式权限请求应选择 allow_once。
         trace2 = tmp_path / 'trace-auto.jsonl'
@@ -358,9 +392,11 @@ async def test_plan_mode_never_skips_permissions_and_rejects_write_requests(tmp_
             acc=acc2, progress=lambda: None, reuse_pool=True, account_key='acct', site='China')
         assert rc2 == 0, error2
         auto_rows = _read_trace(trace2)
+        auto_start = next(row['argv'] for row in auto_rows if row.get('event') == 'start')
+        assert auto_start[auto_start.index('--permission-mode') + 1] == 'bypassPermissions'
         auto_mode = [row['params'] for row in auto_rows
                      if row.get('method') == 'session/set_config_option' and row['params'].get('configId') == 'mode']
-        assert auto_mode and auto_mode[-1].get('value') == 'default'
+        assert auto_mode and auto_mode[-1].get('value') == 'bypassPermissions'
         auto_perm = [row for row in auto_rows if row.get('event') == 'permission_response']
         assert auto_perm and auto_perm[-1]['response']['outcome'] == dict(
             outcome='selected', optionId='allow')
@@ -627,7 +663,7 @@ async def test_handshake_failure_falls_back_to_one_shot_and_keeps_permission_map
     async def fake_spawn(*cmd, **kwargs):
         argv = list(cmd)
         stdin = _FakeStdin()
-        spawned.append((argv, stdin))
+        spawned.append((argv, stdin, kwargs.get('env') or {}))
         if '--acp' in argv:
             # 模拟 ACP 握手立即失败（进程不可用/EOF）。
             proc = SimpleNamespace(
@@ -643,10 +679,13 @@ async def test_handshake_failure_falls_back_to_one_shot_and_keeps_permission_map
         return proc
 
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', fake_spawn)
+    # 注入残留的沙箱标记：plan 必须清除，auto 必须显式置 1。
+    monkeypatch.setenv('CODEBUDDY_IS_SANDBOX', '1')
 
     for permission_mode, expected_flag, forbidden_flag in (
             ('plan', '--permission-mode', '--dangerously-skip-permissions'),
             ('auto', '--dangerously-skip-permissions', '--permission-mode')):
+        spawned.clear()
         manager._controls[thread['id']] = TurnControl(10, 'workbuddy-acp', lambda _: None)
         acc, rc, err = await manager._execute_cli_once(
             thread_id=thread['id'], assistant_msg_id=None, engine='workbuddy',
@@ -655,13 +694,18 @@ async def test_handshake_failure_falls_back_to_one_shot_and_keeps_permission_map
             resume_session_id=None, exit_ip='', progress=lambda: None)
         assert (rc, err) == (0, ''), (permission_mode, rc, err)
         # 每次先尝试 ACP 握手，失败后回退到一次性 codebuddy CLI。
-        assert any('--acp' in argv for argv, _ in spawned)
+        assert any('--acp' in argv for argv, _, _ in spawned)
         one_shot = spawned[-1][0]
         assert '-p' in one_shot and expected_flag in one_shot
         assert forbidden_flag not in one_shot
-        acp_argv = next(argv for argv, _ in reversed(spawned) if '--acp' in argv)
+        acp_argv = next(argv for argv, _, _ in reversed(spawned) if '--acp' in argv)
         for forbidden in ('-y', '--dangerously-skip-permissions', '--auto'):
             assert forbidden not in acp_argv
+        for _, _, spawn_env in spawned:
+            if permission_mode == 'plan':
+                assert 'CODEBUDDY_IS_SANDBOX' not in spawn_env
+            else:
+                assert spawn_env.get('CODEBUDDY_IS_SANDBOX') == '1'
         if permission_mode == 'plan':
             assert acp_argv[acp_argv.index('--permission-mode') + 1] == 'plan'
             # 非交互 one-shot 的 plan 使用 dontAsk，并同时施加只读白名单与写工具黑名单。
@@ -693,7 +737,7 @@ async def test_handshake_failure_falls_back_to_one_shot_and_keeps_permission_map
                 assert forbidden not in one_shot
         else:
             assert '--permission-mode' not in one_shot
-            assert '--permission-mode' not in acp_argv
+            assert acp_argv[acp_argv.index('--permission-mode') + 1] == 'bypassPermissions'
 
     # 斜杠命令与压缩回退 one-shot，不进入 ACP。
     assert cli._cli_adapter('workbuddy', native_slash=True) == 'one-shot'
@@ -709,7 +753,184 @@ async def test_handshake_failure_falls_back_to_one_shot_and_keeps_permission_map
     assert (rc, err) == (0, ''), (rc, err)
     assert len(spawned) == before + 1
     assert '--acp' not in spawned[-1][0] and '-p' in spawned[-1][0]
+    assert 'CODEBUDDY_IS_SANDBOX' not in spawned[-1][2]
     await _close_pools()
+
+
+# ---------------------------------------------------------------------------
+# WorkBuddy auto 模式 bypassPermissions / 沙箱环境变量 / 空回合与 steer 回池保护
+# ---------------------------------------------------------------------------
+
+@async_test
+async def test_workbuddy_set_mode_handles_bypass_permissions_candidates():
+    adapter = workbuddy_acp_server._ADAPTER
+
+    class FakeRunner:
+        def __init__(self, config_options):
+            self.conn = SimpleNamespace(config_options=config_options)
+            self.calls = []
+
+        async def set_config_option(self, key, value):
+            self.calls.append(('config', key, value))
+            return {'configOptions': []}
+
+        async def set_mode(self, mode_id):
+            self.calls.append(('set_mode', mode_id))
+
+    with_bypass = FakeRunner({'mode': dict(id='mode', options=[
+        dict(value='default'), dict(value='plan'), dict(value='bypassPermissions')])})
+    await adapter.set_mode(with_bypass, 'bypassPermissions')
+    assert with_bypass.calls == [('config', 'mode', 'bypassPermissions')]
+
+    # 候选值缺少 bypassPermissions 时跳过，不得回退 default 冲掉启动参数。
+    missing_bypass = FakeRunner({'mode': dict(id='mode', options=[
+        dict(value='default'), dict(value='plan')])})
+    await adapter.set_mode(missing_bypass, 'bypassPermissions')
+    assert missing_bypass.calls == []
+
+    # plan 缺失候选值时仍按原逻辑调用，以触发失败回退安全 one-shot。
+    missing_plan = FakeRunner({'mode': dict(id='mode', options=[dict(value='default')])})
+    await adapter.set_mode(missing_plan, 'plan')
+    assert missing_plan.calls == [('config', 'mode', 'plan')]
+
+    # config_options 无 mode 项时继续回退 session/set_mode。
+    no_option = FakeRunner({})
+    await adapter.set_mode(no_option, 'bypassPermissions')
+    assert no_option.calls == [('set_mode', 'bypassPermissions')]
+
+
+def test_workbuddy_prewarm_env_sets_sandbox_only_for_non_plan(tmp_path, monkeypatch):
+    db, manager, thread, ws = _install_fallback_manager(tmp_path, monkeypatch)
+    try:
+        db.add_message(thread['id'], 'assistant', '最近用过', engine='workbuddy', status='done')
+        captured = []
+        original_spec = runtime.get_pool_adapter('workbuddy')
+        assert original_spec is not None
+
+        async def fake_prewarm(**kwargs):
+            captured.append(kwargs)
+            return {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+
+        monkeypatch.setitem(runtime.POOL_ADAPTERS, 'workbuddy', runtime.PoolAdapterSpec(
+            'workbuddy', original_spec.engines, original_spec.run_fn,
+            prewarm_fn=fake_prewarm, close_fn=original_spec.close_fn, supports_pool=True))
+        monkeypatch.setattr(cli, 'get_runner_user_env', lambda: (
+            {'HOME': str(tmp_path / 'home'), 'CODEBUDDY_IS_SANDBOX': '1'}, None))
+        monkeypatch.setattr(cli, 'has_local_auth', lambda *args, **kwargs: True)
+
+        auto = asyncio.run(manager.prewarm_thread(
+            thread['id'], workspace_dir=str(ws), engine='workbuddy', permission_mode='auto'))
+        assert auto == {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert captured[-1]['env'].get('CODEBUDDY_IS_SANDBOX') == '1'
+        assert captured[-1]['permission'] == 'auto'
+
+        plan = asyncio.run(manager.prewarm_thread(
+            thread['id'], workspace_dir=str(ws), engine='workbuddy', permission_mode='plan'))
+        assert plan == {'ok': True, 'prewarmed': True, 'reason': 'prewarmed'}
+        assert 'CODEBUDDY_IS_SANDBOX' not in captured[-1]['env']
+        assert captured[-1]['permission'] == 'plan'
+    finally:
+        db.close()
+
+
+@async_test
+async def test_reused_connection_empty_turn_destroys_and_retries_once(tmp_path):
+    await _close_pools()
+    binary = _install_fake_workbuddy(tmp_path)
+    workspace = tmp_path / 'ws'
+    workspace.mkdir()
+    trace = tmp_path / 'trace.jsonl'
+    empty_once = tmp_path / 'empty-once.marker'
+    env = {'HOME': str(tmp_path), 'WORKBUDDY_FAKE_TRACE': str(trace),
+           'WORKBUDDY_FAKE_EMPTY_ONCE': str(empty_once),
+           'TAILAI_THREAD_ID': 'thread-wb-empty-retry', 'TAILAI_TURN_TOKEN': 'tok-wb-e1'}
+    try:
+        acc1 = StreamTurnAccumulator('workbuddy')
+        _, rc1, err1 = await workbuddy_acp_server.run_workbuddy_acp_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(workspace),
+            prompt='第一轮', model='', effort='', permission='auto', resume=None,
+            attachments=[], control=TurnControl('wb-e-1', 'workbuddy-acp', lambda _: None),
+            acc=acc1, progress=lambda: None, reuse_pool=True, account_key='acct', site='China')
+        assert rc1 == 0, err1
+        assert workbuddy_acp_server._POOL.idle_count == 1
+        old_pid = next(iter(workbuddy_acp_server._POOL.entries)).proc.pid
+
+        # 复用连接返回仅带 usage_update 的空 end_turn：旧连接销毁并换新连接重试一次。
+        env2 = dict(env, TAILAI_TURN_TOKEN='tok-wb-e2')
+        acc2 = StreamTurnAccumulator('workbuddy')
+        _, rc2, err2 = await workbuddy_acp_server.run_workbuddy_acp_server(
+            binary=str(binary), env=env2, preexec=None, workspace=str(workspace),
+            prompt='EMPTY 空回合', model='', effort='', permission='auto',
+            resume=acc1.session_id, attachments=[],
+            control=TurnControl('wb-e-2', 'workbuddy-acp', lambda _: None),
+            acc=acc2, progress=lambda: None, reuse_pool=True, account_key='acct', site='China')
+        assert rc2 == 0, err2
+        assert acc2.content == '第一段第二段第三段'
+        starts = [row for row in _read_trace(trace) if row.get('event') == 'start']
+        assert len(starts) == 2 and starts[0]['pid'] != starts[1]['pid']
+        assert any(row.get('event') == 'empty_turn' for row in _read_trace(trace))
+        assert await _wait_gone(old_pid)
+        conn, = list(workbuddy_acp_server._POOL.entries)
+        assert conn.proc.pid == starts[1]['pid']
+    finally:
+        await _close_pools()
+
+
+@async_test
+async def test_fresh_connection_empty_turn_does_not_retry_and_not_pooled(tmp_path):
+    await _close_pools()
+    binary = _install_fake_workbuddy(tmp_path)
+    workspace = tmp_path / 'ws'
+    workspace.mkdir()
+    trace = tmp_path / 'trace.jsonl'
+    env = {'HOME': str(tmp_path), 'WORKBUDDY_FAKE_TRACE': str(trace),
+           'TAILAI_THREAD_ID': 'thread-wb-empty-fresh', 'TAILAI_TURN_TOKEN': 'tok-wb-f1'}
+    try:
+        acc = StreamTurnAccumulator('workbuddy')
+        _, rc, error = await workbuddy_acp_server.run_workbuddy_acp_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(workspace),
+            prompt='EMPTY 空回合', model='', effort='', permission='auto', resume=None,
+            attachments=[], control=TurnControl('wb-f-1', 'workbuddy-acp', lambda _: None),
+            acc=acc, progress=lambda: None, reuse_pool=True, account_key='acct', site='China')
+        assert (rc, error) == (0, '')
+        starts = [row for row in _read_trace(trace) if row.get('event') == 'start']
+        assert len(starts) == 1
+        assert workbuddy_acp_server._POOL.idle_count == 0
+        assert await _wait_gone(starts[0]['pid'])
+    finally:
+        await _close_pools()
+
+
+@async_test
+async def test_steer_marks_connection_destroyed_without_retry(tmp_path):
+    await _close_pools()
+    binary = _install_fake_workbuddy(tmp_path)
+    workspace = tmp_path / 'ws'
+    workspace.mkdir()
+    trace = tmp_path / 'trace.jsonl'
+    env = {'HOME': str(tmp_path), 'WORKBUDDY_FAKE_TRACE': str(trace),
+           'WORKBUDDY_FAKE_STEER': '1',
+           'TAILAI_THREAD_ID': 'thread-wb-steer', 'TAILAI_TURN_TOKEN': 'tok-wb-st1'}
+    control = TurnControl('wb-st-1', 'workbuddy-acp', lambda _: None)
+    try:
+        acc = StreamTurnAccumulator('workbuddy')
+        task = asyncio.create_task(workbuddy_acp_server.run_workbuddy_acp_server(
+            binary=str(binary), env=env, preexec=None, workspace=str(workspace),
+            prompt='开始', model='', effort='', permission='auto', resume=None,
+            attachments=[], control=control, acc=acc, progress=lambda: None,
+            reuse_pool=True, account_key='acct', site='China'))
+        await _wait_trace(trace, lambda rows: any(row.get('event') == 'prompt' for row in rows))
+        item = control.submit('steer-1', '追加内容', [])
+        _, rc, error = await asyncio.wait_for(task, 8)
+        assert (rc, error) == (0, '')
+        assert control.items[item['id']]['status'] == 'accepted'
+        rows = _read_trace(trace)
+        assert len([row for row in rows if row.get('event') == 'start']) == 1
+        assert len([row for row in rows if row.get('event') == 'prompt']) == 2
+        assert '第一段' in acc.content and '追加已送达' in acc.content
+        assert workbuddy_acp_server._POOL.idle_count == 0
+    finally:
+        await _close_pools()
 
 
 # ---------------------------------------------------------------------------

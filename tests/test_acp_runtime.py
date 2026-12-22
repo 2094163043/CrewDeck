@@ -927,3 +927,58 @@ async def test_prewarm_with_spec_put_failure_closes_handed_off_connection(
         assert runtime.POOL_COORDINATOR.starting_count() == 0
     finally:
         await pool.close()
+
+
+@async_test
+async def test_verify_stop_reusable_rejects_steered_connection(monkeypatch):
+    class SteerConn:
+        def __init__(self):
+            self.alive = True
+            self.proc = SimpleNamespace(pid=12345, returncode=None)
+            self.used_turn_tokens = {'tok'}
+            self.reusable = False
+            self._steer_used = True
+
+    monkeypatch.setattr(runtime, 'find_descendant_pids', lambda pid: (True, []))
+    monkeypatch.setattr(runtime, 'scan_turn_token_pids', lambda tokens, exclude=None: [])
+    conn = SteerConn()
+    assert await runtime._verify_stop_reusable(conn, cancel_ok=True, converged=True) is False
+    assert conn.reusable is False
+    conn._steer_used = False
+    assert await runtime._verify_stop_reusable(conn, cancel_ok=True, converged=True) is True
+    assert conn.reusable is True
+
+
+@async_test
+async def test_run_pooled_rejects_steered_connection_from_pool():
+    pool = runtime.IdlePool()
+    stale = MemoryConnection()
+    stale._steer_used = True
+    await pool.put('k', stale)
+    borrowed_flags = []
+
+    async def open_connection():
+        return MemoryConnection()
+
+    async def run(conn, borrowed):
+        borrowed_flags.append(borrowed)
+        return 0, ''
+
+    result = await runtime.run_pooled(
+        pool=pool, key='k', open_connection=open_connection, run=run, acc=None,
+        control=None, register=None, reuse_pool=True, stop_event=None)
+    assert result == (None, 0, '') and borrowed_flags == [True]
+    assert stale.closed == 1 and pool.idle_count == 0
+
+    fresh = MemoryConnection()
+
+    async def run_steer(conn, borrowed):
+        conn._steer_used = True
+        return 0, ''
+
+    result = await runtime.run_pooled(
+        pool=pool, key='k2', open_connection=lambda: asyncio.sleep(0, result=fresh),
+        run=run_steer, acc=None, control=None, register=None, reuse_pool=True, stop_event=None)
+    assert result == (None, 0, '')
+    assert fresh.closed == 1 and pool.idle_count == 0
+    await pool.close()

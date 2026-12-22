@@ -1304,10 +1304,11 @@
     return Number.isFinite(n) ? format(n) : '—';
   }
 
-  function gatewayHealth(health = {}) {
-    return [['正常', health.normal], ['限流', health.ratelimit], ['过载', health.overload],
-      ['异常', health.error], ['实时 RPM', health.rpm]].map(([label, value]) =>
-      `<span class="gw-chip">${label} ${gatewayNumber(value)}</span>`).join('');
+  // 轻状态圆点：与用量卡片胶囊保持同一状态语义，供页签与面板标题复用。
+  function gatewayDot(gateway) {
+    const status = !gateway ? '待发现' : gateway.ok ? '在线' : gateway.partial ? '部分可用' : '离线';
+    const tone = gateway?.ok ? ' is-online' : gateway ? ' is-warn' : '';
+    return `<span class="gw-dot${tone}" role="img" aria-label="${status}" title="${status}"></span>`;
   }
 
   const gatewayKeyStatus = key => key.off ? '已停用' : '已启用';
@@ -1319,52 +1320,224 @@
     return group?.platform?.toLowerCase() === 'anthropic' ? 'anthropic' : 'openai';
   }
 
+  function gatewayGroupLabel(group) {
+    const base = [group?.name || group?.id || '未命名分组', group?.platform || '未知平台', `${gatewayNumber(group?.rate_multiplier)}×`].join(' · ');
+    return group?.status && group.status !== 'active' ? `${base}（未激活）` : base;
+  }
+
+  // 单行分段控件：原生 radio 保留 name/value 语义，CSS 通过 :has(input:checked) 呈现选中态。
+  function gatewaySegment(name, choices, current, ariaLabel) {
+    const values = choices.map(([value]) => value);
+    const selected = values.includes(current) ? current : values[0];
+    return `<div class="gw-seg" role="radiogroup" aria-label="${escapeHtml(ariaLabel)}" data-mc-no-slider>${choices.map(([value, text]) =>
+      `<label class="gw-seg-item"><input class="sr-only-radio" type="radio" name="${escapeHtml(name)}" value="${escapeHtml(value)}" ${value === selected ? 'checked' : ''}><span>${escapeHtml(text)}</span></label>`
+    ).join('')}</div>`;
+  }
+
+  // 入口地址预览条：data 属性保存双入口真实地址，切换时由事件层只改文本避免重绘跳动。
+  function gatewayEndpointBar(localUrl, publicUrl, mode) {
+    const url = mode === 'public' ? publicUrl : localUrl;
+    return `<div class="gw-endpoint-bar" data-gw-endpoint-bar data-gw-local-url="${escapeHtml(localUrl)}" data-gw-public-url="${escapeHtml(publicUrl)}">
+      <code class="gw-endpoint-url mono" title="${escapeHtml(url)}">${escapeHtml(url)}</code>
+      <button type="button" class="copy-btn gw-copy-btn" data-gw-copy-url="${escapeHtml(url)}">复制</button>
+    </div>`;
+  }
+
+  // 内置网关可见性：仅已在线、已显式配置、已导入渠道或存在导入来源渠道时展示；未部署/已移走默认隐藏。
+  function isBuiltinGatewayVisible(kind, row, hasImportedOverride = null) {
+    if (!row) return false;
+    if (row.ok === true || row.configured === true || Number(row.imported_count || 0) > 0) return true;
+    return Boolean(hasImportedOverride ?? hasImportedGatewayProvider(kind));
+  }
+
   function renderGatewayDiscover() {
     const data = state.gatewayDiscover, mag = data?.magpie, sub = data?.sub2api;
     const generic = (Array.isArray(data?.generic) ? data.generic : []).filter(item => item && item.id);
-    const plugin = data?.plugin_config || {};
+    const plugin = data?.plugin_config || state.gatewayPluginConfig || {};
     const keys = mag?.caller_keys || [], groups = sub?.groups || [];
-    const md = state.gatewayMagpieDraft, sd = state.gatewaySubDraft;
+    const md = state.gatewayMagpieDraft || {}, sd = state.gatewaySubDraft || {};
     const selectedKey = keys.find(k => k.id === md.key_id) || keys[0];
     const group = groups.find(g => g.id === sd.group_id) || groups[0];
-    const reuse = state.customProviders.filter(p => p.has_key && p.id !== officialId);
+    const reuse = (state.customProviders || []).filter(p => p.has_key && p.id !== officialId);
     const reusable = reuse.find(p => p.id === sd.reuse_provider_id);
-    const panelOk = mag || sub ? !!(mag?.ok && sub?.ok) : null;
-    const overall = data ? {ok: panelOk === null ? generic.every(item => item.ok) : !!(panelOk && generic.every(item => item.ok)),
-      partial: !!(mag?.ok || sub?.ok || mag?.partial || sub?.partial || generic.some(item => item.ok))} : null;
+    const showMag = data ? isBuiltinGatewayVisible('magpie', mag) : false;
+    const showSub = data ? isBuiltinGatewayVisible('sub2api', sub) : false;
+    const showGeneric = generic.length > 0;
+    const visibleTabs = data ? ['magpie', 'sub2api', 'generic'].filter(kind =>
+      kind === 'magpie' ? showMag : kind === 'sub2api' ? showSub : showGeneric) : [];
+    const visibleStatuses = [];
+    if (showMag) visibleStatuses.push(mag);
+    if (showSub) visibleStatuses.push(sub);
+    if (showGeneric) visibleStatuses.push(...generic);
+    // 整体状态只按可见网关聚合；已发现但无可见网关时为中性态，不沿用离线红点。
+    const overall = data && visibleTabs.length
+      ? {ok: visibleStatuses.every(s => s.ok), partial: visibleStatuses.some(s => s.ok || s.partial)}
+      : null;
+    const overallHtml = data && !visibleTabs.length
+      ? '<span class="gw-status is-idle">未发现</span>'
+      : gatewayStatus(overall);
     const err = g => g?.error ? `<p class="gw-notice">${escapeHtml(g.error)}</p>` : '';
-    // Sub2API 入口优先展示插件配置里的实际地址，未配置时回退到原来的固定文案。
-    const localEntry = plugin.sub2api_local_url || '127.0.0.1:8080/v1';
-    const publicEntry = plugin.sub2api_public_url || 'api.example.com/v1';
     const protocolLabel = protocol => gatewayProtocols.find(([id]) => id === normalizeGatewayProtocol(protocol))?.[1] || 'OpenAI /v1';
-    const genericCards = generic.map(item => `<article class="gw-block gw-generic-card">
-        <div class="gw-heading"><h5>${escapeHtml(item.name || item.id)}</h5>${gatewayStatus({ok: item.ok})}</div>
-        <p class="quota-note mono">${escapeHtml(item.url || '')}</p>
-        <p class="quota-note">${gatewayNumber(item.model_count)} 个模型 · ${escapeHtml(protocolLabel(item.protocol))}${positive(item.imported_count) > 0 ? ` · 已导入 ${gatewayNumber(item.imported_count)} 个渠道` : ''}</p>
-        ${item.error ? `<p class="gw-notice">${escapeHtml(item.error)}</p>` : ''}
+    const protocolIds = gatewayProtocols.map(([id]) => id);
+    const pickProtocol = value => {
+      const normalized = normalizeGatewayProtocol(value);
+      return protocolIds.includes(normalized) ? normalized : 'openai';
+    };
+    // 入口地址默认值：Magpie 补齐公网地址，Sub2API 沿用插件配置中的本机/公网入口。
+    const magpieLocalUrl = String(mag?.local_url || plugin.magpie_url || 'http://127.0.0.1:3425/v1');
+    const magpiePublicUrl = String(plugin.magpie_public_url || 'https://magpie.example.com/v1');
+    const sub2LocalUrl = String(plugin.sub2api_local_url || 'http://127.0.0.1:8080/v1');
+    const sub2PublicUrl = String(plugin.sub2api_public_url || 'https://api.example.com/v1');
+    const magEndpoint = md.endpoint_mode === 'public' ? 'public' : 'local';
+    const magPublicShareHint = Boolean(mag?.ok && (mag?.lan === false || mag?.tunnels === false));
+    const subEndpoint = sd.endpoint_mode === 'public' ? 'public' : 'local';
+    const subKeySource = sd.key_source === 'reuse' ? 'reuse' : 'new';
+    const magProtocol = pickProtocol(md.protocol);
+    const subProtocol = pickProtocol(group && sd.group_id === group.id && sd.protocol ? sd.protocol : gatewayDefaultProtocol(group));
+    let activeTab = '';
+    if (visibleTabs.length) {
+      activeTab = visibleTabs.includes(state.gatewayDiscoverTab) ? state.gatewayDiscoverTab : visibleTabs[0];
+      if (state.gatewayDiscoverTab !== activeTab) state.gatewayDiscoverTab = activeTab;
+    }
+    const feedback = state.gatewayError || (state.gatewayBusy ? '正在处理…' : state.gatewayDiscoverLoading ? '正在发现网关…' : '');
+    const discovering = state.gatewayBusy || state.gatewayDiscoverLoading;
+    // Magpie 摘要：模型、密钥与分组数量单行克制展示。
+    const magSummary = [`${gatewayNumber(mag?.model_count)} 个模型`, `${keys.length} 个密钥`,
+      positive(mag?.group_count) > 0 ? `${gatewayNumber(mag.group_count)} 个分组` : ''].filter(Boolean).join(' · ');
+    // Sub2API 健康摘要：只保留正常与实时 RPM，非零异常另行以柔和告警标签呈现。
+    const health = sub?.health || {};
+    const healthSummary = [Number.isFinite(health.normal) ? `正常 ${gatewayNumber(health.normal)}` : '',
+      Number.isFinite(health.rpm) ? `实时 ${gatewayNumber(health.rpm)} RPM` : '实时 RPM —'].filter(Boolean).join(' · ');
+    const healthAlerts = [['限流', health.ratelimit, 'is-warn'], ['过载', health.overload, 'is-warn'], ['异常', health.error, 'is-err']]
+      .filter(([, n]) => positive(n) > 0);
+    const healthAlertHtml = healthAlerts.map(([label, n, tone]) =>
+      `<span class="gw-health-alert ${tone}">${label} ${gatewayNumber(n)}</span>`).join('');
+    const subAnomalies = healthAlerts.reduce((sum, [, n]) => sum + positive(n), 0);
+    const magKeysField = keys.length
+      ? `<select name="key_id" class="clean-input gw-select">${keys.map(k =>
+          `<option value="${escapeHtml(k.id)}" ${selectedKey && k.id === selectedKey.id ? 'selected' : ''}>${escapeHtml(gatewayKeyLabel(k))}</option>`).join('')}</select>`
+      : '<span class="gw-muted">暂无可导入的调用密钥</span>';
+    const subGroupsField = groups.length
+      ? `<select name="group_id" class="clean-input gw-select">${groups.map(g =>
+          `<option value="${escapeHtml(g.id)}" ${group && g.id === group.id ? 'selected' : ''}>${escapeHtml(gatewayGroupLabel(g))}</option>`).join('')}</select>`
+      : '<span class="gw-muted">暂无可导入的分组</span>';
+    const reuseField = reuse.length
+      ? `<select name="reuse_provider_id" class="clean-input gw-select">${reuse.map(p =>
+          `<option value="${escapeHtml(p.id)}" ${reusable && p.id === reusable.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select>`
+      : '<span class="gw-muted">暂无带 Key 的自定义渠道</span>';
+    const genericRows = generic.map(item => `<div class="gw-generic-row">
+        <div class="gw-generic-main">
+          <div class="gw-generic-title">${gatewayDot({ok: item.ok})}<strong>${escapeHtml(item.name || item.id)}</strong></div>
+          <code class="gw-generic-url mono" title="${escapeHtml(item.url || '')}">${escapeHtml(item.url || '')}</code>
+          <span class="gw-generic-meta">${gatewayNumber(item.model_count)} 个模型 · ${escapeHtml(protocolLabel(item.protocol))}${positive(item.imported_count) > 0 ? ` · 已导入 ${gatewayNumber(item.imported_count)} 个渠道` : ''}</span>
+          ${item.error ? `<p class="gw-notice">${escapeHtml(item.error)}</p>` : ''}
+        </div>
         <button type="button" class="soft-btn is-sm" data-gw-import-local="${escapeHtml(item.id)}" ${state.gatewayBusy ? 'disabled' : ''}>一键导入</button>
-      </article>`).join('');
-    return `<div class="gw-heading"><h4>本机网关对接</h4>${gatewayStatus(overall)}
-      <button type="button" class="soft-btn is-sm" data-gw-action="discover" ${state.gatewayBusy || state.gatewayDiscoverLoading ? 'disabled' : ''}>↻ 发现/刷新</button></div>
-      <div class="gw-feedback" role="status">${escapeHtml(state.gatewayError || (state.gatewayBusy ? '正在处理…' : state.gatewayDiscoverLoading ? '正在发现网关…' : ''))}</div>
-      ${data ? `<div class="gw-columns">
-        <form class="gw-block" data-gw-form="magpie"><div class="gw-heading"><h5>Magpie</h5>${gatewayStatus(mag)}</div>
-          <p class="quota-note">${gatewayNumber(mag?.model_count)} 个模型 · ${gatewayNumber(mag?.group_count)} 个分组</p>${err(mag)}
-          ${keys.length ? gatewayChoices('调用密钥', 'key_id', keys.map(k => [k.id, gatewayKeyLabel(k)]), selectedKey.id) : '<p class="quota-note">暂无可导入的调用密钥</p>'}
-          ${gatewayChoices('协议', 'protocol', gatewayProtocols, md.protocol)}
-          <button class="solid-btn" ${!selectedKey || state.gatewayBusy ? 'disabled' : ''}>一键导入 Magpie</button></form>
-        <form class="gw-block" data-gw-form="sub2api"><div class="gw-heading"><h5>Sub2API</h5>${gatewayStatus(sub)}</div>
-          <div class="gw-chips">${gatewayHealth(sub?.health)}</div>${err(sub)}
-          ${groups.length ? gatewayChoices('分组', 'group_id', groups.map(g => [g.id, `${g.name} · ${g.platform || '未知平台'} · ${g.status || '未知状态'} · ${gatewayNumber(g.rate_multiplier)}×`]), group.id) : '<p class="quota-note">暂无可导入的分组</p>'}
-          ${gatewayChoices('入口', 'endpoint_mode', [['local', `本机直连 ${localEntry}`], ['public', `公网 ${publicEntry}`]], sd.endpoint_mode)}
-          ${gatewayChoices('协议', 'protocol', gatewayProtocols, group && sd.group_id === group.id && sd.protocol || gatewayDefaultProtocol(group))}
-          ${gatewayChoices('Key 来源', 'key_source', [['new', '输入新 Key'], ['reuse', '复用已有渠道']], sd.key_source)}
-          <div data-gw-key="reuse" ${sd.key_source !== 'reuse' ? 'hidden' : ''}>${reuse.length ? gatewayChoices('复用渠道', 'reuse_provider_id', reuse.map(p => [p.id, p.name]), reusable?.id) : '<p class="quota-note">暂无带 Key 的自定义渠道</p>'}</div>
-          <label data-gw-key="new" ${sd.key_source !== 'new' ? 'hidden' : ''}><span class="field-label">Sub2API Key</span><input name="api_key" type="password" class="clean-input" autocomplete="new-password" ${sd.key_source === 'new' ? 'required' : 'disabled'}></label>
-          <button class="solid-btn" ${!group || state.gatewayBusy ? 'disabled' : ''}>一键导入 Sub2API</button></form>
-      </div>` : ''}
-      ${generic.length ? `<div class="gw-generic-list"><div class="gw-heading"><h5>通用本机网关</h5><small>${generic.length} 个已启用</small></div>
-        <div class="gw-columns">${genericCards}</div></div>` : ''}`;
+      </div>`).join('');
+    // 仅渲染可见网关的页签，未部署或已移走的内置网关不出现红点页签。
+    const magTab = `<button type="button" class="gw-tab${activeTab === 'magpie' ? ' is-active' : ''}" role="tab" id="gwTabMagpie" data-gw-tab="magpie" aria-selected="${activeTab === 'magpie'}" aria-controls="gwPanelMagpie" tabindex="${activeTab === 'magpie' ? '0' : '-1'}"><span>Magpie</span>${gatewayDot(mag)}</button>`;
+    const subTab = `<button type="button" class="gw-tab${activeTab === 'sub2api' ? ' is-active' : ''}" role="tab" id="gwTabSub2api" data-gw-tab="sub2api" aria-selected="${activeTab === 'sub2api'}" aria-controls="gwPanelSub2api" tabindex="${activeTab === 'sub2api' ? '0' : '-1'}"><span>Sub2API</span>${gatewayDot(sub)}${subAnomalies > 0 ? `<span class="gw-tab-badge" title="限流 / 过载 / 异常合计">${gatewayNumber(subAnomalies)}</span>` : ''}</button>`;
+    const genericTab = `<button type="button" class="gw-tab${activeTab === 'generic' ? ' is-active' : ''}" role="tab" id="gwTabGeneric" data-gw-tab="generic" aria-selected="${activeTab === 'generic'}" aria-controls="gwPanelGeneric" tabindex="${activeTab === 'generic' ? '0' : '-1'}"><span>通用网关</span><span class="gw-tab-count">${gatewayNumber(generic.length)}</span></button>`;
+    const tabs = visibleTabs.length ? `<div class="gw-tabs" role="tablist" aria-label="本机网关类型" data-mc-no-slider>
+        ${showMag ? magTab : ''}${showSub ? subTab : ''}${showGeneric ? genericTab : ''}
+      </div>` : '';
+    const magPanel = `<form class="gw-panel" data-gw-form="magpie" data-gw-panel="magpie" id="gwPanelMagpie" role="tabpanel" aria-labelledby="gwTabMagpie" ${activeTab === 'magpie' ? '' : 'hidden'}>
+        <div class="gw-panel-head">
+          <div class="gw-panel-title"><h5>Magpie</h5>${gatewayDot(mag)}</div>
+          <div class="gw-panel-meta">${magSummary}</div>
+        </div>
+        ${err(mag)}
+        <div class="gw-form-grid">
+          <label class="gw-field-row">
+            <span class="gw-field-label">调用密钥</span>
+            <span class="gw-field-control">${magKeysField}</span>
+          </label>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接入入口</span>
+            <div class="gw-field-control">
+              ${gatewaySegment('endpoint_mode', [['local', '本机直连'], ['public', '公网地址']], magEndpoint, 'Magpie 接入入口')}
+              ${gatewayEndpointBar(magpieLocalUrl, magpiePublicUrl, magEndpoint)}
+              ${magPublicShareHint ? `<p class="gw-notice" data-gw-public-share-hint="magpie"${magEndpoint === 'public' ? '' : ' hidden'}>当前 Magpie 未开启共享或隧道，公网地址可能返回 403；建议改用本机直连，或在 Magpie「网络与共享」中开启共享。</p>` : ''}
+            </div>
+          </div>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接口协议</span>
+            <div class="gw-field-control">${gatewaySegment('protocol', gatewayProtocols, magProtocol, 'Magpie 接口协议')}</div>
+          </div>
+        </div>
+        <div class="gw-panel-foot">
+          ${positive(mag?.imported_count) > 0 ? `<span class="gw-panel-foot-note">已导入 ${gatewayNumber(mag.imported_count)} 个渠道</span>` : ''}
+          <button class="solid-btn" ${!selectedKey || state.gatewayBusy ? 'disabled' : ''}>一键导入 Magpie</button>
+        </div>
+      </form>`;
+    const subPanel = `<form class="gw-panel" data-gw-form="sub2api" data-gw-panel="sub2api" id="gwPanelSub2api" role="tabpanel" aria-labelledby="gwTabSub2api" ${activeTab === 'sub2api' ? '' : 'hidden'}>
+        <div class="gw-panel-head">
+          <div class="gw-panel-title"><h5>Sub2API</h5>${gatewayDot(sub)}</div>
+          <div class="gw-panel-meta"><span class="gw-health-summary">${healthSummary}</span>${healthAlertHtml}</div>
+        </div>
+        ${err(sub)}
+        <div class="gw-form-grid">
+          <label class="gw-field-row">
+            <span class="gw-field-label">渠道分组</span>
+            <span class="gw-field-control">${subGroupsField}</span>
+          </label>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接入入口</span>
+            <div class="gw-field-control">
+              ${gatewaySegment('endpoint_mode', [['local', '本机直连'], ['public', '公网地址']], subEndpoint, 'Sub2API 接入入口')}
+              ${gatewayEndpointBar(sub2LocalUrl, sub2PublicUrl, subEndpoint)}
+            </div>
+          </div>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接口协议</span>
+            <div class="gw-field-control">${gatewaySegment('protocol', gatewayProtocols, subProtocol, 'Sub2API 接口协议')}</div>
+          </div>
+          <div class="gw-field-row">
+            <span class="gw-field-label">密钥来源</span>
+            <div class="gw-field-control">${gatewaySegment('key_source', [['new', '输入新 Key'], ['reuse', '复用已有渠道']], subKeySource, 'Sub2API 密钥来源')}</div>
+          </div>
+          <label class="gw-field-row" data-gw-key="new" ${subKeySource !== 'new' ? 'hidden' : ''}>
+            <span class="gw-field-label">API Key</span>
+            <span class="gw-field-control"><input name="api_key" type="password" class="clean-input" autocomplete="new-password" placeholder="粘贴 Sub2API Key" ${subKeySource === 'new' ? 'required' : 'disabled'}></span>
+          </label>
+          <label class="gw-field-row" data-gw-key="reuse" ${subKeySource !== 'reuse' ? 'hidden' : ''}>
+            <span class="gw-field-label">复用渠道</span>
+            <span class="gw-field-control">${reuseField}</span>
+          </label>
+        </div>
+        <div class="gw-panel-foot">
+          ${positive(sub?.imported_count) > 0 ? `<span class="gw-panel-foot-note">已导入 ${gatewayNumber(sub.imported_count)} 个渠道</span>` : ''}
+          <button class="solid-btn" ${!group || state.gatewayBusy ? 'disabled' : ''}>一键导入 Sub2API</button>
+        </div>
+      </form>`;
+    const genericPanel = generic.length ? `<div class="gw-panel gw-generic-panel" data-gw-panel="generic" id="gwPanelGeneric" role="tabpanel" aria-labelledby="gwTabGeneric" ${activeTab === 'generic' ? '' : 'hidden'}>
+        <div class="gw-generic-list">${genericRows}</div>
+      </div>` : '';
+    // 无任何可见网关时展示克制的中性空态与添加引导，不渲染离线面板或失败提示。
+    const emptyState = `<p class="gw-muted gw-discover-empty">未检测到本机网关。若本机运行 Ollama、LM Studio 或独立 Magpie，可在下方「通用本机网关配置」添加；若接入自托管面板，可在「插件配置」填写地址后点击「发现/刷新」。</p>`;
+    return `<div class="gw-discover">
+      <div class="gw-discover-head">
+        <div class="gw-discover-title"><h4>本机网关对接</h4>${overallHtml}</div>
+        <button type="button" class="soft-btn is-sm gw-discover-btn" data-gw-action="discover" ${discovering ? 'disabled' : ''}>${discovering ? '发现中…' : '↻ 发现/刷新'}</button>
+      </div>
+      <div class="gw-feedback" role="status">${escapeHtml(feedback)}</div>
+      ${data ? (visibleTabs.length ? `${tabs}
+      <div class="gw-surface">${showMag ? magPanel : ''}${showSub ? subPanel : ''}${genericPanel}</div>` : emptyState) : ''}
+    </div>`;
+  }
+
+  // 入口切换时同步 Magpie 公网共享提示显隐，只改 hidden 不重绘表单，避免布局抖动。
+  if (typeof syncGatewayEndpointPreview === 'function' && !syncGatewayEndpointPreview.__gwShareHintWrapped) {
+    const originalSyncGatewayEndpointPreview = syncGatewayEndpointPreview;
+    syncGatewayEndpointPreview = function (form) {
+      originalSyncGatewayEndpointPreview(form);
+      if (form?.dataset?.gwForm !== 'magpie') return;
+      const hint = form.querySelector?.('[data-gw-public-share-hint="magpie"]');
+      if (!hint) return;
+      const mode = (form.elements?.endpoint_mode && form.elements.endpoint_mode.value) || 'local';
+      hint.hidden = mode !== 'public';
+    };
+    syncGatewayEndpointPreview.__gwShareHintWrapped = true;
   }
 
   function renderGatewayBindings(p) {
@@ -1420,8 +1593,8 @@
     const {sub2api: sub, magpie: mag} = gateways;
     const generic = (Array.isArray(gateways.generic) ? gateways.generic : []).filter(item => item && item.id);
     const showAll = showLocalGatewaysEnabled();
-    const showSub = Boolean(sub) && (showAll || Number(sub.imported_count || 0) > 0 || hasImportedGatewayProvider('sub2api'));
-    const showMag = Boolean(mag) && (showAll || Number(mag.imported_count || 0) > 0 || hasImportedGatewayProvider('magpie'));
+    const showSub = Boolean(sub) && (Number(sub.imported_count || 0) > 0 || hasImportedGatewayProvider('sub2api') || (showAll && (sub.ok === true || sub.configured === true)));
+    const showMag = Boolean(mag) && (Number(mag.imported_count || 0) > 0 || hasImportedGatewayProvider('magpie') || (showAll && (mag.ok === true || mag.configured === true)));
     // 默认关闭且没有已导入网关时彻底隐藏，旧本地快照也不能形成闪现。
     if (!showSub && !showMag && !generic.length) return '';
     const health = sub?.health || {}, st = sub?.today || {}, mt = mag?.today || {};

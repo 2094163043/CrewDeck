@@ -218,14 +218,18 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
             overlap.push([buttons[i].textContent.trim(),buttons[j].textContent.trim()]);
         }
       }
-      const fonts = take(${JSON.stringify(inputs)}).map(el => parseFloat(getComputedStyle(el).fontSize));
+      const fonts = take(${JSON.stringify(inputs)})
+        .filter(el => !el.matches('input[type="radio"],input[type="checkbox"],input[type="hidden"]'))
+        .map(el => parseFloat(getComputedStyle(el).fontSize));
       return {overflow,overlap,fonts};
     })()`);
     assert.deepEqual(result.overflow, [], label + ' 横向溢出');
     assert.deepEqual(result.overlap, [], label + ' 按钮重叠');
     if (touch && inputs.length) {
       assert.ok(result.fonts.length, label + ' 未测到输入框');
-      assert.ok(result.fonts.every(size => size >= 16), label + ' 触屏字号 ' + result.fonts);
+      // 苹果触屏要求 ≥16px 防聚焦放大；非苹果触屏沿用样式表的 13.5px 紧凑字号。
+      const floor = await evaluate("document.documentElement.classList.contains('is-apple-touch') ? 16 : 13.5");
+      assert.ok(result.fonts.every(size => size >= floor), label + ' 触屏字号 ' + result.fonts);
       minimumFont = Math.min(minimumFont, ...result.fonts);
     }
     checks++;
@@ -235,7 +239,7 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
     for (const domain of ['Page','Runtime','Log','Network']) await dev(domain+'.enable');
     await dev('Emulation.setDeviceMetricsOverride', {width,height,mobile:touch,deviceScaleFactor:1});
     await dev('Emulation.setTouchEmulationEnabled', {enabled:touch, maxTouchPoints:1});
-    await dev('Page.addScriptToEvaluateOnNewDocument', {source:`localStorage.setItem('tailai_theme',${JSON.stringify(theme)});localStorage.setItem('tailai:onboarding:v1',JSON.stringify({status:'skipped',local_onboarding_done:true}));`});
+    await dev('Page.addScriptToEvaluateOnNewDocument', {source:`localStorage.setItem('tailai_theme',${JSON.stringify(theme)});localStorage.setItem('tailai:onboarding:v1',JSON.stringify({status:'skipped',local_onboarding_done:true}));localStorage.setItem('crewdeck_settings_legacy_v1','1');`});
     await dev('Page.navigate', {url:origin+'/#thread='+fixture.legacy});
     await until(() => evaluate("document.querySelector('#chatStream')?.textContent.includes('旧渠道的历史回复')"), '旧会话加载');
     assert.equal(await evaluate('innerWidth'), width);
@@ -383,7 +387,7 @@ async function auditViewport(cdp, origin, fixture, viewport, index) {
       await click(card+' .is-accent[data-gw-action="bind"]');
       await until(() => visible(card+' .gw-bind-form'),'挂载详情展开');
       assert.equal(await count(card+' .gw-bind-form input[name=engine][value=claude]'),0);
-      await layout('挂载详情',[card,card+' .gw-bind-form'],[card+' .quota-actions',card+' .gw-chips'],[card+' .gw-bind-form [name=model]']);
+      await layout('挂载详情',[card,card+' .gw-bind-form'],[card+' .quota-actions',card+' .gw-chips'],[card+' .gw-bind-form [name=name]']);
       await click(card+' [data-gw-action="cancel-bind"]');
     }
     const form = '#customProviderForm';
@@ -488,7 +492,7 @@ async function main() {
       const address = backend.output.match(/Uvicorn running on (http:\/\/127\.0\.0\.1:\d+)/);
       const data = backend.output.match(/FIXTURE (\{[^\n]+\})/);
       return address && data && {origin:address[1],fixture:JSON.parse(data[1])};
-    }, '隔离 Uvicorn 启动');
+    }, '隔离 Uvicorn 启动', 20000);
     assert.ok(await files.stat(path.join(root,'data/hub.db')));
     browser = startProcess(binary, [
       '--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--disable-background-networking',

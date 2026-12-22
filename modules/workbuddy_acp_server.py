@@ -50,7 +50,7 @@ _POOL_MAX_IDLE = 3
 _POOL_IDLE_SECONDS = hub_config.CLI_POOL_IDLE_SECONDS
 _TAIL_DRAIN_SECONDS = 1.0
 _PLAN_MODE_ID = 'plan'
-_AUTO_MODE_ID = 'default'
+_AUTO_MODE_ID = 'bypassPermissions'
 # S4：所有可能改变 WorkBuddy/Claude 进程账号、配置、出口或密钥的环境变量都参与池键哈希。
 _POOL_ENV_KEYS = (
     'HOME',
@@ -120,10 +120,15 @@ def _build_argv(binary, workspace, mode='auto'):
     argv = [str(binary), '--acp']
     if mode == 'plan':
         argv.extend(['--permission-mode', 'plan'])
+    else:
+        # 非 plan 显式跳过权限确认，避免 Bash 等工具反复弹出 Approval required。
+        argv.extend(['--permission-mode', 'bypassPermissions'])
     for index, item in enumerate(argv):
         if item in _FORBIDDEN_PLAN_ARGS:
             raise WorkBuddyAcpHandshakeError(f'禁止的权限参数：{item}')
-        if item == '--permission-mode' and index + 1 < len(argv) and argv[index + 1] == 'bypassPermissions':
+        # 仅在 plan 模式禁止 bypassPermissions，防止只读保护被绕过。
+        if (mode == 'plan' and item == '--permission-mode'
+                and index + 1 < len(argv) and argv[index + 1] == 'bypassPermissions'):
             raise WorkBuddyAcpHandshakeError('plan 模式禁止 --permission-mode bypassPermissions')
     return argv
 
@@ -178,14 +183,26 @@ class _WorkBuddyAdapter(AcpPoolAdapter):
     plan_mode_id = _PLAN_MODE_ID
     auto_mode_id = _AUTO_MODE_ID
     include_cache_write_tokens = True
+    # 复用连接出现无内容空回合或发生过 steer 时不得回池，避免后台队列污染连接池。
+    reject_empty_borrowed_turn = True
     effort_aliases = {
         'off': 'disabled', 'none': 'disabled', 'disabled': 'disabled',
         'auto': 'enabled', 'default': 'enabled', 'enabled': 'enabled',
     }
 
     async def set_mode(self, runner, mode_id):
-        if 'mode' in runner.conn.config_options:
-            await runner.set_config_option('mode', mode_id)
+        option = runner.conn.config_options.get('mode')
+        if isinstance(option, dict):
+            values = _option_values(option)
+            if mode_id in values:
+                await runner.set_config_option('mode', mode_id)
+            elif mode_id == 'bypassPermissions':
+                # 旧夹具或特殊账号未暴露 bypassPermissions 时直接跳过，
+                # 避免回退成 default 把启动参数 --permission-mode bypassPermissions 冲掉。
+                return
+            else:
+                # plan 缺失候选值时仍按原逻辑调用，触发失败并回退到安全 one-shot。
+                await runner.set_config_option('mode', mode_id)
         else:
             await runner.set_mode(mode_id)
 

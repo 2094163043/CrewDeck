@@ -161,6 +161,117 @@
       event.preventDefault();navJump(nav.current+(event.key==='ArrowUp'?-1:1));
     });scheduleMsgNav(true);
   }
+  // 入口模式切换时只更新预览条文本与复制目标，不重建整块表单，避免输入焦点丢失。
+  function syncGatewayEndpointPreview(form) {
+    if (!form) return;
+    const bar = form.querySelector?.('[data-gw-endpoint-bar]');
+    if (!bar) return;
+    const modeField = form.elements?.endpoint_mode;
+    const mode = (modeField && modeField.value) || 'local';
+    const url = mode === 'public' ? (bar.dataset.gwPublicUrl || '') : (bar.dataset.gwLocalUrl || '');
+    const urlEl = bar.querySelector?.('.gw-endpoint-url');
+    const copyBtn = bar.querySelector?.('.gw-copy-btn');
+    if (urlEl && urlEl.textContent !== url) {
+      urlEl.textContent = url;
+      urlEl.title = url;
+    }
+    if (copyBtn && copyBtn.dataset.gwCopyUrl !== url) {
+      copyBtn.dataset.gwCopyUrl = url;
+      if (copyBtn._gwCopyTimer) { clearTimeout(copyBtn._gwCopyTimer); copyBtn._gwCopyTimer = 0; }
+      copyBtn.classList.remove('mc-copy-ok');
+      copyBtn.textContent = '复制';
+    }
+  }
+
+  function resolveGatewayDiscoverTab(card) {
+    const allowed = ['magpie', 'sub2api', 'generic'];
+    let tab = allowed.includes(state.gatewayDiscoverTab) ? state.gatewayDiscoverTab : '';
+    if (card) {
+      // 面板列表优先从当前卡片读取，兼容仅实现 querySelector 的测试桩。
+      const panels = typeof card.querySelectorAll === 'function' ? Array.from(card.querySelectorAll('[data-gw-panel]')) : [];
+      const panelNames = panels.map(panel => panel?.dataset?.gwPanel || panel?.getAttribute?.('data-gw-panel') || '').filter(Boolean);
+      const hasPanel = name => panelNames.length
+        ? panelNames.includes(name)
+        : Boolean(typeof card.querySelector === 'function' && card.querySelector(`[data-gw-panel="${name}"]`));
+      if (!tab || !hasPanel(tab)) {
+        tab = panelNames[0] || '';
+        if (!tab && typeof card.querySelector === 'function') {
+          for (const name of allowed) {
+            if (card.querySelector(`[data-gw-panel="${name}"]`)) { tab = name; break; }
+          }
+        }
+      }
+    }
+    if (state.gatewayDiscoverTab !== tab) state.gatewayDiscoverTab = tab;
+    return tab;
+  }
+
+  function syncGatewayDiscoverTabs(card) {
+    const root = card || $('gatewayDiscoverCard');
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const tab = resolveGatewayDiscoverTab(root);
+    for (const btn of root.querySelectorAll('[data-gw-tab]')) {
+      const active = btn.dataset.gwTab === tab;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+    }
+    for (const panel of root.querySelectorAll('[data-gw-panel]')) {
+      panel.hidden = panel.dataset.gwPanel !== tab;
+    }
+  }
+
+  // 页签切换只改状态与显隐，不发起网络请求，也不重绘卡片。
+  function setGatewayDiscoverTab(tab) {
+    if (!['magpie', 'sub2api', 'generic'].includes(tab)) return;
+    const card = $('gatewayDiscoverCard');
+    state.gatewayDiscoverTab = tab;
+    // 目标面板不存在时回落到卡片中首个可见面板，不再硬编码回到 Magpie。
+    resolveGatewayDiscoverTab(card);
+    syncGatewayDiscoverTabs(card);
+  }
+
+  // 复制入口地址：复用项目剪贴板工具，按钮文案与扫光 1.8 秒后恢复，固定最小宽度避免挤跳。
+  async function copyGatewayEndpoint(button) {
+    const url = button?.dataset?.gwCopyUrl || '';
+    if (!url) return;
+    let ok = false;
+    try {
+      if (typeof copyTextSafe === 'function') ok = await copyTextSafe(url);
+      else if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+        ok = true;
+      }
+    } catch (_) { ok = false; }
+    if (!ok) {
+      showToast('复制失败，请手动复制');
+      return;
+    }
+    const bar = button.closest?.('.gw-endpoint-bar');
+    const urlEl = bar?.querySelector?.('.gw-endpoint-url');
+    button.textContent = '已复制 ✓';
+    button.classList.add('mc-copy-ok');
+    if (urlEl) {
+      urlEl.classList.remove('mc-copy-flash');
+      void urlEl.offsetWidth;
+      urlEl.classList.add('mc-copy-flash');
+    }
+    if (button._gwCopyTimer) clearTimeout(button._gwCopyTimer);
+    if (urlEl && urlEl._gwFlashTimer) clearTimeout(urlEl._gwFlashTimer);
+    button._gwCopyTimer = setTimeout(() => {
+      if (button.isConnected !== false) {
+        button.textContent = '复制';
+        button.classList.remove('mc-copy-ok');
+      }
+    }, 1800);
+    if (urlEl) {
+      urlEl._gwFlashTimer = setTimeout(() => {
+        if (urlEl.isConnected !== false) urlEl.classList.remove('mc-copy-flash');
+      }, 1800);
+    }
+    showToast('已复制地址');
+  }
+
   function redrawGatewayDiscover(clearKey = false) {
     const card = $('gatewayDiscoverCard');
     if (!card) return;
@@ -168,6 +279,14 @@
     card.innerHTML = renderGatewayDiscover();
     const input = card.querySelector('[name="api_key"]');
     if (input && secret) input.value = secret;
+    syncGatewayDiscoverTabs(card);
+    // 新渲染的 select 立刻完成自定义下拉增强；88_motion_craft 的 MutationObserver 仍会兜底扫描。
+    const motion = typeof window !== 'undefined' ? window.TailMotion : null;
+    if (motion && typeof motion.syncCustomSelects === 'function') {
+      try { motion.syncCustomSelects(card); } catch (_) {}
+    } else if (typeof scanCustomSelects === 'function') {
+      try { scanCustomSelects(card); } catch (_) {}
+    }
   }
 
   function redrawGatewaySaved() {
@@ -187,19 +306,34 @@
       Object.assign(d, {engine: fields.engine.value, model: fields.model.value,
         name: (fields.namedItem ? fields.namedItem('name')?.value : fields.name?.value) || d.name || '', activate: fields.activate.checked});
     } else if (kind === 'magpie') {
-      Object.assign(state.gatewayMagpieDraft, {key_id: fields.key_id?.value || '', protocol: fields.protocol.value});
+      Object.assign(state.gatewayMagpieDraft, {
+        key_id: fields.key_id?.value || '',
+        protocol: fields.protocol?.value || 'openai',
+        endpoint_mode: fields.endpoint_mode?.value || 'local'
+      });
+      if (field.name === 'endpoint_mode') syncGatewayEndpointPreview(form);
     } else {
       const group_id = fields.group_id?.value || '';
       if (field.name === 'group_id') fields.protocol.value = gatewayDefaultProtocol(state.gatewayDiscover?.sub2api?.groups?.find(g => g.id === group_id));
-      const key_source = fields.key_source.value;
+      const key_source = fields.key_source?.value || 'new';
       if (field.name === 'key_source') {
-        for (const block of form.querySelectorAll('[data-gw-key]')) block.hidden = block.dataset.gwKey !== key_source;
-        fields.api_key.disabled = key_source !== 'new';
-        fields.api_key.required = key_source === 'new';
-        if (fields.api_key.disabled) fields.api_key.value = '';
+        const blocks = form.querySelectorAll ? form.querySelectorAll('[data-gw-key]') : [];
+        for (const block of blocks) block.hidden = block.dataset.gwKey !== key_source;
+        if (fields.api_key) {
+          fields.api_key.disabled = key_source !== 'new';
+          fields.api_key.required = key_source === 'new';
+          if (fields.api_key.disabled) fields.api_key.value = '';
+        }
       }
-      Object.assign(state.gatewaySubDraft, {group_id, protocol: fields.protocol.value, endpoint_mode: fields.endpoint_mode.value,
-        key_source, reuse_provider_id: form.querySelector('[name="reuse_provider_id"]:checked')?.value || ''});
+      const reuseValue = fields.reuse_provider_id?.value || form.querySelector?.('[name="reuse_provider_id"]:checked')?.value || '';
+      Object.assign(state.gatewaySubDraft, {
+        group_id,
+        protocol: fields.protocol?.value || gatewayDefaultProtocol(state.gatewayDiscover?.sub2api?.groups?.find(g => g.id === group_id)),
+        endpoint_mode: fields.endpoint_mode?.value || 'local',
+        key_source,
+        reuse_provider_id: reuseValue
+      });
+      if (field.name === 'endpoint_mode') syncGatewayEndpointPreview(form);
     }
   }
 
@@ -372,11 +506,13 @@
       }
     } else {
       const body = {source: kind, protocol: fields.protocol.value};
-      if (kind === 'magpie') body.key_id = fields.key_id.value;
-      else {
-        Object.assign(body, {group_id: fields.group_id.value, endpoint_mode: fields.endpoint_mode.value});
+      if (kind === 'magpie') {
+        body.key_id = fields.key_id?.value || '';
+        body.endpoint_mode = fields.endpoint_mode?.value || 'local';
+      } else {
+        Object.assign(body, {group_id: fields.group_id?.value || '', endpoint_mode: fields.endpoint_mode?.value || 'local'});
         if (fields.key_source.value === 'reuse') {
-          body.reuse_provider_id = form.querySelector('[name="reuse_provider_id"]:checked')?.value;
+          body.reuse_provider_id = fields.reuse_provider_id?.value || form.querySelector('[name="reuse_provider_id"]:checked')?.value;
           // 复用渠道未选择属于校验失败，直接返回 false。
           if (!body.reuse_provider_id) { showToast('请选择要复用的渠道'); return false; }
         } else body.api_key = fields.api_key.value.trim();
@@ -1281,8 +1417,10 @@
       }
       // 真实浏览器重载：保持旋转加载态，写入一次性完成标记后立即重载；
       // 新页面就绪后由 completeStartup() 中的 consumeReloadDoneFeedback() 展示「已刷新 ✓」。
+      // 真实浏览器重载前再次写入 10 分钟冷却，避免刷新完成后立即再次弹出更新条。
       try {
         if (typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem('tailai_sw_cooldown_until_v1', String(Date.now() + 600000));
           sessionStorage.setItem('tailai_reload_done_v1', JSON.stringify({ ts: Date.now(), source }));
         }
       } catch (_) {}
@@ -1382,9 +1520,25 @@
       const raw = String(document.querySelector(selector)?.getAttribute?.(attr) || '');
       return /[?&]v=([0-9a-f]{8,})/i.exec(raw)?.[1] || '';
     };
+    // 无 crypto.subtle 环境（如 Tailscale HTTP）回退读取构建时写入的 data-shell-key。
+    const readDatasetShellKey = () => {
+      try {
+        return String(document?.documentElement?.dataset?.shellKey || '').trim();
+      } catch (_) {
+        return '';
+      }
+    };
+    const hasSubtleDigest = () => {
+      try {
+        return typeof crypto !== 'undefined' && typeof crypto?.subtle?.digest === 'function' && typeof TextEncoder === 'function';
+      } catch (_) {
+        return false;
+      }
+    };
     const canCompareShell = () => Boolean(
       (typeof window.__tailaiPageShellKey === 'string' && window.__tailaiPageShellKey)
       || readAssetHash('script[src*="/static/app.js?v="]', 'src')
+      || readDatasetShellKey()
     );
     // 计算当前页面已加载的 JS/CSS 组合哈希（与 build_app_js.mjs 生成的 tailai-shell-<hash> 口径一致）。
     const getPageShellKey = () => {
@@ -1393,21 +1547,37 @@
       }
       const jsHash = readAssetHash('script[src*="/static/app.js?v="]', 'src');
       const cssHash = readAssetHash('link[href*="/static/app.css?v="]', 'href');
-      if (!jsHash || !cssHash || typeof crypto?.subtle?.digest !== 'function' || typeof TextEncoder !== 'function') {
-        return Promise.resolve('');
+      const datasetShell = readDatasetShellKey();
+      if (!jsHash || !cssHash || !hasSubtleDigest()) {
+        return Promise.resolve(datasetShell);
       }
       if (!pageShellPromise) {
         pageShellPromise = crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${jsHash}:${cssHash}`))
           .then(buf => 'tailai-shell-' + Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 10))
-          .catch(() => '');
+          .catch(() => '')
+          .then(key => key || datasetShell);
       }
       return pageShellPromise;
+    };
+    // 从 /sw.js 源码兜底提取当前缓存外壳版本键，供 GET_SW_META 超时或返回空串时恢复比对能力。
+    const fetchWorkerShellFromSw = async () => {
+      try {
+        if (typeof fetch !== 'function') return '';
+        const response = await fetch('/sw.js', { cache: 'no-store' });
+        const text = response && typeof response.text === 'function' ? await response.text() : '';
+        const match = /tailai-shell-[0-9a-f]{8,}/.exec(String(text || ''));
+        return match ? match[0] : '';
+      } catch (_) {
+        return '';
+      }
     };
     const getWorkerShellKey = (worker) => {
       if (!worker || typeof worker.postMessage !== 'function') return Promise.resolve('');
       if (typeof worker.shellKey === 'string' && worker.shellKey) return Promise.resolve(worker.shellKey);
       if (workerShellCache.has(worker)) return workerShellCache.get(worker);
-      if (typeof MessageChannel !== 'function') return Promise.resolve('');
+      if (typeof MessageChannel !== 'function') return fetchWorkerShellFromSw();
+      const metaTimeout = Number(window.__tailaiSwMetaTimeoutMs);
+      const timeoutMs = Number.isFinite(metaTimeout) && metaTimeout > 0 ? metaTimeout : 1200;
       const job = new Promise(resolve => {
         let settled = false;
         const channel = new MessageChannel();
@@ -1418,13 +1588,19 @@
           try { channel.port1.onmessage = null; channel.port1.close?.(); } catch (_) {}
           resolve(typeof val === 'string' ? val : '');
         };
-        const timer = setTimeout(() => finish(''), 150);
+        const timer = setTimeout(() => finish(''), timeoutMs);
         channel.port1.onmessage = (ev) => finish(ev?.data?.shell || '');
         try {
           worker.postMessage({type: 'GET_SW_META'}, [channel.port2]);
         } catch (_) {
           finish('');
         }
+      }).then(async value => {
+        let shell = value;
+        if (!shell) shell = await fetchWorkerShellFromSw();
+        // 超时或返回空串时删除缓存，避免后续永久复用空结果。
+        if (!shell) workerShellCache.delete(worker);
+        return shell;
       });
       workerShellCache.set(worker, job);
       return job;
@@ -1465,6 +1641,14 @@
         // 始终优先使用最新 registration.waiting，避免 watch 缓存的旧 worker 已失效。
         const target = (registration?.waiting?.state === 'installed' ? registration.waiting : null)
           || (waiting?.state === 'installed' ? waiting : null);
+        // 手动点击无损刷新同样记录已刷新版本，避免同版本再次触发自动刷新循环。
+        try {
+          if (typeof sessionStorage !== 'undefined') {
+            const shellKey = String(target?.shellKey || waiting?.shellKey || '');
+            if (shellKey) sessionStorage.setItem('tailai_sw_auto_reloaded_v1', shellKey);
+            else if (target) void getWorkerShellKey(target).then(key => { if (key) sessionStorage.setItem('tailai_sw_auto_reloaded_v1', key); }).catch(() => {});
+          }
+        } catch (_) {}
         if (!target) { reload(); return; }
         navigator.serviceWorker.addEventListener('controllerchange', reload, {once: true});
         try { target.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
@@ -1513,14 +1697,76 @@
         // 原生 F5 或下拉刷新后页面已加载最新静态资源：直接静默激活同版 SW，避免重复弹提示。
         if (pageShell && workerShell && pageShell === workerShell) {
           hideBar();
+          try {
+            if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('tailai_sw_applied_shell_v1', workerShell);
+          } catch (_) {}
           if (!autoActivatedWorkers.has(worker)) {
             autoActivatedWorkers.add(worker);
             try { worker.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
           }
           return;
         }
+        // 本机页面确实落后于 waiting 版本：空闲安全态下自动无损刷新，否则展示提示条。
+        if (pageShell && workerShell && pageShell !== workerShell) {
+          const autoReloadEnabled = window.__tailaiEnableAutoSwReload === true
+            || (!window.__tailaiPageShellKey && window.__tailaiDisableAutoSwReload !== true);
+          if (autoReloadEnabled && isIdleForAutoReload(workerShell)) {
+            try {
+              if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('tailai_sw_auto_reloaded_v1', workerShell);
+            } catch (_) {}
+            flushReloadDraft();
+            setCooldown(reloadCooldownMs());
+            let reloaded = false;
+            const reload = () => {
+              if (reloaded || disposed) return;
+              reloaded = true;
+              try { navigator.serviceWorker.removeEventListener?.('controllerchange', reload); } catch (_) {}
+              if (typeof window.__tailaiAutoReloadHook === 'function') {
+                window.__tailaiAutoReloadHook(workerShell);
+                return;
+              }
+              window.location.reload();
+            };
+            navigator.serviceWorker.addEventListener?.('controllerchange', reload, {once: true});
+            try { worker.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
+            setTimeout(reload, 1500);
+            return;
+          }
+          presentOrDeferWaiting(worker);
+          return;
+        }
         presentOrDeferWaiting(worker);
       }).catch(() => presentOrDeferWaiting(worker));
+    };
+    // 自动无损刷新安全态：无输入法组合/待提交、无草稿与未发附件、无运行流、未打开设置遮罩且未刷新过同版本。
+    const isIdleForAutoReload = (workerShell) => {
+      try {
+        if (busy()) return false;
+        if (typeof hasUnsentAttachments === 'function' && hasUnsentAttachments()) return false;
+        const input = typeof $ === 'function' ? $('promptInput') : null;
+        if (input && String(input.value || '')) return false;
+        // 复用会话运行态判断（覆盖本机会话、流式消息与压缩态）；单模块加载时按等价条件兜底。
+        if (typeof isConversationRunning === 'function') {
+          if (isConversationRunning()) return false;
+        } else if (typeof state !== 'undefined' && state) {
+          const conversationRunning = Boolean(
+            state.activeThread?.running
+            || state.activeThread?.compacting
+            || (state.activeThreadId && typeof state.compactingThreads?.has === 'function' && state.compactingThreads.has(state.activeThreadId))
+            || state.activePcSession?.running
+            || (typeof state.messages?.some === 'function' && state.messages.some(message => message?.status === 'streaming'))
+          );
+          if (conversationRunning) return false;
+        }
+        const overlay = typeof $ === 'function' ? $('sheetOverlay') : null;
+        const settingsOpen = Boolean(overlay && overlay.hidden === false
+          && typeof document?.querySelector === 'function' && document.querySelector('.sheet-panel.is-settings'));
+        if (settingsOpen) return false;
+        if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('tailai_sw_auto_reloaded_v1') === workerShell) return false;
+        return true;
+      } catch (_) {
+        return false;
+      }
     };
     const watchWorker = (worker) => {
       if (!worker || observedWorkers.has(worker)) return;
@@ -2534,6 +2780,10 @@
         return;
       }
 
+      const gwTab = e.target.closest('[data-gw-tab]');
+      if (gwTab) { setGatewayDiscoverTab(gwTab.dataset.gwTab); return; }
+      const gwCopy = e.target.closest('[data-gw-copy-url]');
+      if (gwCopy) { await copyGatewayEndpoint(gwCopy); return; }
       const gatewayButton = e.target.closest('[data-gw-action]');
       if (gatewayButton) { await gatewayAction(gatewayButton); return; }
 
@@ -3373,6 +3623,8 @@
         if (typeof handle === 'function') handle(field);
         return;
       }
+      // 原生 select 只在 change 时通知，补上后分组/密钥/入口切换与自定义下拉保持同一套草稿同步。
+      if (field.form?.dataset.gwForm) updateGatewayDraft(field);
       if (field.matches('.budget-amount, .budget-since-input') && field.form) syncBudgetSinceUi(field.form);
       if(field.form?.id==='customProviderForm' && field.name==='total_limit_since_at') state.customDraft.total_limit_since_at=field.value;
       if ((field.id === 'cpRqPresetSel' || field.id === 'cpRqAuthTypeSel') && field.form) {
@@ -5558,12 +5810,20 @@
       consumeReloadDoneFeedback();
       // 首屏初始化完成后延迟空闲预热用量快照，避免首次点开弹窗干等网络。
       if (typeof scheduleUsagePrewarm === 'function') scheduleUsagePrewarm();
+      // Hub 服务端新版本提醒：进入工作台后延迟 4 秒静默检查，不阻塞首屏。
+      if (typeof startHubUpdateMonitor === 'function') startHubUpdateMonitor();
     };
     window.addEventListener('hashchange', openThreadHash);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener?.('message',event=>{
         if (document.documentElement.getAttribute('data-auth-locked') === '1') return;
         const msg=event.data;
+        // Service Worker 询问用户是否正聚焦查看目标会话：通过 MessagePort 立即回复实时状态。
+        if(msg?.type==='TAILAI_QUERY_VIEWING'){
+          const viewing=typeof isViewingNotificationTarget==='function'?isViewingNotificationTarget(msg.scope,msg.id):false;
+          try{event.ports?.[0]?.postMessage?.({viewing});}catch(_){}
+          return;
+        }
         if(msg?.type==='tailai_open_task'&&['cloud','pc'].includes(msg.scope)&&typeof msg.id==='string'&&msg.id)Promise.resolve(openTaskTarget(msg.scope,msg.id)).finally(() => window.TailMotion?.syncSliders?.(true));
         // Service Worker 已发出系统通知时回传页面，登记互斥状态并关闭同目标网页卡片。
         if(msg?.type==='tailai_system_notified'&&['cloud','pc'].includes(msg.scope)&&typeof msg.id==='string'&&msg.id&&typeof noteSystemNotified==='function')noteSystemNotified(msg.scope,msg.id);
@@ -5724,4 +5984,5 @@
     } catch (_) { /* 转发失败不影响原事件处理 */ }
   };
 
+  void '20261222-jp-static-cache-bust';
   init();

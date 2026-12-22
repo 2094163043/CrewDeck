@@ -4,11 +4,11 @@
 
 # CrewDeck
 
-**v1.4.3 · 本机桌面 & VPS 服务器双模式 AI 班组工作台**
+**v1.4.4 · 本机桌面 & VPS 服务器双模式 AI 班组工作台**
 
 [English](README.md) · **简体中文**
 
-[![版本](https://img.shields.io/badge/version-v1.4.3-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3)
+[![版本](https://img.shields.io/badge/version-v1.4.4-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.4)
 [![Release](https://img.shields.io/github/v/release/2094163043/CrewDeck?style=flat-square&label=release)](https://github.com/2094163043/CrewDeck/releases/latest)
 [![下载量](https://img.shields.io/github/downloads/2094163043/CrewDeck/total?style=flat-square&logo=github)](https://github.com/2094163043/CrewDeck/releases)
 [![许可证](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
@@ -45,7 +45,7 @@
 **直接复制下面这段提示词，发给任意 AI 编程助手（Claude Code / Codex / Cursor / Antigravity / Pi 等）：**
 
 ```text
-请帮我在这台电脑或云服务器上下载、安装并上手使用 CrewDeck v1.4.3。
+请帮我在这台电脑或云服务器上下载、安装并上手使用 CrewDeck v1.4.4。
 
 开始前先阅读 CrewDeck 仓库中的 docs/AGENT_START.md 与 docs/WORKFLOW_INTERVIEW.md。
 然后检测我的硬件与软件环境：操作系统、CPU 核心数、可用内存（运存 RAM）、
@@ -53,7 +53,7 @@
 用通俗的话告诉我这台机器适合哪一档配置、需要多少 CPU / 内存 / 硬盘。
 
 接着询问我希望怎么用，并帮我二选一：
-1) 本机电脑（local 模式）：优先从 GitHub Releases v1.4.3 直接下载 Windows .exe、
+1) 本机电脑（local 模式）：优先从 GitHub Releases v1.4.4 直接下载 Windows .exe、
    macOS .dmg 或 Linux .AppImage / .deb 桌面安装包（已内嵌后端引擎，双击即用）；
    也可以 git clone 源码后运行 start.bat / start.command / start.sh。
 2) 云服务器（vps 模式）：推荐用 Docker Compose 或单实例 systemd 部署（监听 18880），
@@ -73,7 +73,7 @@
 ```yaml
 repo: https://github.com/2094163043/CrewDeck
 release_latest: https://github.com/2094163043/CrewDeck/releases/latest
-release_tag_v1_4_3: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3
+release_tag_v1_4_4: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.4
 modes:
   local:
     intent: 本机桌面 / 个人电脑

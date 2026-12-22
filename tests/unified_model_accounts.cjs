@@ -19,6 +19,8 @@ const sourceWithoutFoldSelects = source
   .replace(/<select\b[^>]*id="cpRq(?:Method|AuthType)Sel"[\s\S]*?<\/select>/g, '')
   // 账号 API Key 表单按 option_schema 动态渲染枚举项（如 GLM 国内/国际站），属于显式允许的原生下拉。
   .replace(/<select\b[^>]*data-key-option="[^"]*"[\s\S]*?<\/select>/g, '')
+  // 本机网关发现区下拉框已由 88_motion_craft 增强为自定义下拉，允许保留原生 select。
+  .replace(/<select\b[^>]*class="[^"]*\bgw-select\b[^"]*"[\s\S]*?<\/select>/g, '')
   .replace(/<details\b[^>]*id="(?:translateConfigFold|customExitsFold|modelMetadataFold|localGatewaysFold|workbenchCustomFold|remoteQuotaDetails)"[^>]*>[\s\S]*?<\/details>/g, '')
   // 推送表单（Webhook 格式 / Bark 等级）属于显式允许的原生下拉。
   .replace(/<form class="push-form"[^>]*>[\s\S]*?<\/form>/g, '')

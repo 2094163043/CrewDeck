@@ -783,7 +783,8 @@
     gatewayError: '',
     gatewayBindModal: null,
     gatewaySubDraft: {group_id: '', endpoint_mode: 'local', protocol: '', key_source: 'new', reuse_provider_id: ''},
-    gatewayMagpieDraft: {key_id: '', protocol: 'openai'},
+    gatewayMagpieDraft: {key_id: '', protocol: 'openai', endpoint_mode: 'local'},
+    gatewayDiscoverTab: 'magpie',
     glmConfig: { site: 'cn', has_key: false, masked_key: '' },
     kimiConfig: { has_key: false, masked_key: '' },
     exits: [],
@@ -1150,7 +1151,16 @@
     const baseUrl = String(channel?.base_url || '').trim();
     const configuredLocal = (Array.isArray(state.localGateways) ? state.localGateways : [])
       .some(row => row && String(row.url || '').trim() && String(row.url || '').trim() === baseUrl);
-    const trustedLoopback = /^http:\/\/(?:127\.0\.0\.1:(?:3430|8080))(?:[/?#]|$)/i.test(baseUrl);
+    const trimSlash = value => String(value || '').trim().replace(/\/+$/, '');
+    const normalizedBaseUrl = trimSlash(baseUrl);
+    const discoveredMagpieLocal = [state.gatewayDiscover?.magpie?.local_url,
+      state.gatewayDiscover?.plugin_config?.magpie_url, state.gatewayPluginConfig?.magpie_url]
+      .some(url => {
+        const localUrl = trimSlash(url);
+        return Boolean(localUrl && normalizedBaseUrl && localUrl === normalizedBaseUrl);
+      });
+    const trustedLoopback = /^http:\/\/(?:127\.0\.0\.1:(?:3425|3430|8080))(?:[/?#]|$)/i.test(baseUrl)
+      || discoveredMagpieLocal;
     if (channel && (channel.source === 'local_gateway' || configuredLocal || trustedLoopback)) {
       return buildInfo(directId, '本机网关直连', 'local_gateway');
     }
@@ -4375,14 +4385,24 @@
       subscription = await registration.pushManager.subscribe({userVisibleOnly: true, applicationServerKey});
       keys = readSubscriptionKeys(subscription);
     }
+    let replaceSubId = '';
+    try {
+      if (typeof localStorage !== 'undefined') replaceSubId = localStorage.getItem('tailai_push_sub_id') || '';
+    } catch (_) {}
+    const pushDeviceId = typeof getLocalPushDeviceId === 'function' ? getLocalPushDeviceId() : '';
     const res = await apiFetch('/api/push/subscriptions', {method: 'POST', silent: true, body: JSON.stringify({
       endpoint: subscription.endpoint,
       keys,
       user_agent: navigator.userAgent || '',
       label: env.deviceLabel,
-      platform: env.platform
+      platform: env.platform,
+      device_id: pushDeviceId,
+      replace_id: replaceSubId
     })});
     state.localPushEndpoint = subscription.endpoint || '';
+    if (typeof computePushEndpointHash === 'function') {
+      state.localPushEndpointHash = subscription.endpoint ? await computePushEndpointHash(subscription.endpoint) : '';
+    }
     setLocalPushSubId(res?.subscription?.id);
     saveUiPrefs({browser_notify: true});
     await loadPushConfig(true);
@@ -4394,6 +4414,7 @@
     const endpoint = subscription?.endpoint || state.localPushEndpoint || '';
     if (subscription && typeof subscription.unsubscribe === 'function') await subscription.unsubscribe();
     state.localPushEndpoint = '';
+    state.localPushEndpointHash = '';
     setLocalPushSubId('');
     await apiFetch('/api/push/unsubscribe', {method: 'POST', silent: true, body: JSON.stringify({endpoint})});
     await loadPushConfig(true);
@@ -6776,11 +6797,13 @@
     } catch (_) {}
     return true;
   }
-  function markThreadRead(id) {
+  function markThreadRead(id, options = {}) {
+    closeSystemNotificationsForTarget('cloud', id, options);
     if (!clearThreadUnread(state.threads.find(item=>item.id===id))) return;
     apiFetch('/api/threads/'+encodeURIComponent(id)+'/read',{method:'POST',body:'{}',silent:true}).catch(()=>{});
   }
   function clearPcSessionUnread(id) {
+    closeSystemNotificationsForTarget('pc', id);
     if (!state.pcUnreadDone.has(id)) return;
     const item=state.pcSessions.find(item => item.id === id),wasFolderUnreadDone=isFolderUnreadDone(item,true);
     rememberDoneRead(item, true);
@@ -7248,6 +7271,52 @@
     }
     if (handleUsageEvent(msg)) return;
     if(msg.type==='inbox_updated'){refreshInbox();return;}
+    if(msg.type==='inbox_ack'){
+      const ackedIds=new Set();
+      const mergeAck=(threadId,info)=>{
+        const tid=String(threadId || '');
+        if(!tid)return;
+        let ack=null;
+        if(info && typeof info==='object' && !Array.isArray(info)){
+          const mid=info.mid ?? info.message_id ?? info.last_msg_id ?? null;
+          const ts=info.ts ?? info.updated_at ?? msg.updated_at ?? null;
+          ack={mid,ts};
+        }else if(info !== undefined && info !== null && info !== ''){
+          ack={mid:info,ts:msg.updated_at ?? null};
+        }else if(msg.message_id !== undefined || msg.last_msg_id !== undefined || msg.updated_at !== undefined){
+          ack={mid:msg.message_id ?? msg.last_msg_id ?? null,ts:msg.updated_at ?? null};
+        }
+        if(ack)inboxAcks[tid]=ack;
+        ackedIds.add(tid);
+        const row=state.threads.find(item=>item.id===tid);
+        if(row){
+          row.inbox_manual=false;
+          if('inbox_kind' in row && (row.last_msg_id == null || ack?.mid == null || row.last_msg_id === ack.mid)){
+            row.inbox_kind=null;
+            row.inbox_excerpt='';
+          }
+          if(msg.mark_read===true || msg.markRead===true)row.unread_done=0;
+        }
+      };
+      if(msg.acks && typeof msg.acks==='object' && !Array.isArray(msg.acks)){
+        for(const [tid,info] of Object.entries(msg.acks))mergeAck(tid,info);
+      }else if(Array.isArray(msg.acks)){
+        for(const item of msg.acks)if(item)mergeAck(item.thread_id ?? item.id,item);
+      }
+      if(Array.isArray(msg.items)){
+        for(const item of msg.items)if(item)mergeAck(item.thread_id ?? item.id,item);
+      }
+      if(Array.isArray(msg.thread_ids)){
+        for(const tid of msg.thread_ids)mergeAck(tid,msg);
+      }
+      if(msg.thread_id)mergeAck(msg.thread_id,msg);
+      if(!ackedIds.size && msg.id)mergeAck(msg.id,msg);
+      try{localStorage.setItem(inboxAckKey,JSON.stringify(inboxAcks));}catch(_){}
+      for(const tid of ackedIds)inboxRemote?.delete(tid);
+      if(ackedIds.size)closeSystemNotificationsForTargets('cloud',ackedIds);
+      paintInbox();
+      return;
+    }
     if(msg.type==='dots_updated'){
       if(msg.summary) state.dotsSummary = msg.summary;
       const dotsCnt = typeof document !== 'undefined' && document.querySelector ? document.querySelector('#dotsTabCnt') : null;
@@ -7335,6 +7404,10 @@
     if(msg.type==='thread_state')state.threadsVersion='';
     const changedRows = new Set();
     if(msg.type==='thread_read'){
+      if(msg.thread_id){
+        const focusedEcho=msg.thread_id===state.activeThreadId&&pageFocused();
+        closeSystemNotificationsForTarget('cloud',msg.thread_id,{keepTaskPopups:focusedEcho});
+      }
       const target = state.threads.find(item=>item.id===msg.thread_id);
       if (clearThreadUnread(target)) {
         if (target && target.inbox_kind === 'unread_done') {
@@ -7365,19 +7438,35 @@
         if (runningOnly && quickFilterScope === 'cloud' && prevRunning && !isThreadRunning(thread, false) && !runningViewOrder.has(thread.id)) {
           runningViewOrder.set(thread.id, false);
         }
-        if(msg.type==='thread_state'&&!msg.compact_result)notifyInbox(thread,msg.finished_status||(wasTurnRunning&&!thread.running?thread.last_status:null));
+        if(msg.type==='thread_state'&&!msg.compact_result){
+          const finishedSignal=msg.finished_status||(wasTurnRunning&&!thread.running?thread.last_status:null);
+          if(finishedSignal)notifyInbox(thread,finishedSignal);
+        }
         syncSidebarLiveProgress(thread);
-        if(thread.id===state.activeThreadId && visiblePage())markThreadRead(thread.id);
+        if(thread.id===state.activeThreadId && pageFocused())markThreadRead(thread.id,{keepTaskPopups:true});
         updatedThreads.push(thread);
       }
       syncInboxFromThreads(updatedThreads, msg.type === 'events_snapshot');
+      if(msg.type==='events_snapshot'){
+        const readIds=updatedThreads
+          .filter(item=>item?.id && Number(item.unread_done)===0 && !inferredInbox(item))
+          .map(item=>String(item.id));
+        if(readIds.length)closeSystemNotificationsForTargets('cloud',readIds);
+      }
     }else return;
     renderThreads(changedRows);
   }
   let eventsDelay=1000;
   const inboxLabels={needs_confirm:'待确认',interrupted:'中断/异常',unread_done:'跑完未看'};
   const inboxPrompts={needs_confirm:'确认，请按此方案直接执行并验证。',interrupted:'上一轮中途中断了，请核对当前状态并接着继续完成。'};
-  const inboxAckKey='tailai_inbox_acks', notifiedInbox=new Set(), busyInbox=new Set();
+  const inboxAckKey='tailai_inbox_acks', notifiedInboxKey='tailai_notified_inbox_v1', busyInbox=new Set();
+  const notifiedInbox=new Set();
+  try{
+    const saved=JSON.parse(localStorage.getItem(notifiedInboxKey)||'[]');
+    if(Array.isArray(saved)){
+      for(const key of saved.slice(-256))if(typeof key==='string'&&key)notifiedInbox.add(key);
+    }
+  }catch(_){}
   let inboxAcks={}, inboxRemote=null, inboxEpoch=0, inboxFilter='all', inboxOnly=false;
   let runningOnly = false, doneOnly = false, quickFilterScope = state.sideScope;
   const runningViewOrder = new Map(), doneReadInView = new Set();
@@ -7714,8 +7803,83 @@
   }
   const notifiedPopup=new Set(), taskCards=new Set();
   const pageFocused=()=>typeof document==='undefined'||(!document.hidden&&(typeof document.hasFocus!=='function'||document.hasFocus()));
-  function rememberTask(seen,key){seen.add(key);if(seen.size>512)seen.delete(seen.values().next().value);}
+  function isViewingNotificationTarget(scope,id){
+    if(!pageFocused())return false;
+    if(scope==='cloud')return !state.activePcSessionId&&String(state.activeThreadId||'')===String(id);
+    if(scope==='pc')return String(state.activePcSessionId||'')===String(id);
+    return false;
+  }
+  if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
+    window.addEventListener('focus',()=>{
+      const id=state.activeThreadId;
+      if(!id||state.activePcSessionId||!pageFocused())return;
+      const thread=state.threads.find(item=>item.id===id)||(state.activeThread?.id===id?state.activeThread:null);
+      if(Number(thread?.unread_done)>0)markThreadRead(id,{keepTaskPopups:true});
+    });
+  }
+  function rememberTask(seen,key){
+    if(seen===notifiedInbox&&seen.has(key))seen.delete(key);
+    seen.add(key);
+    if(seen.size>512)seen.delete(seen.values().next().value);
+    if(seen===notifiedInbox){
+      while(seen.size>256)seen.delete(seen.values().next().value);
+      try{
+        if(typeof localStorage!=='undefined'&&typeof localStorage.setItem==='function'){
+          localStorage.setItem(notifiedInboxKey,JSON.stringify(Array.from(seen)));
+        }
+      }catch(_){}
+    }
+  }
+  function persistNotifiedInbox(){
+    try{
+      if(typeof localStorage!=='undefined'&&typeof localStorage.setItem==='function'){
+        localStorage.setItem(notifiedInboxKey,JSON.stringify(Array.from(notifiedInbox)));
+      }
+    }catch(_){}
+  }
   function dismissTaskPopups(scope,id){for(const card of taskCards)if(card.scope===scope&&card.id===id)card.remove();}
+  const SYSTEM_NOTIFY_BANNER_GRACE_MS=8000;
+  function closeSystemNotificationsForTargets(scope,ids,options={}){
+    const targetIds=new Set(Array.from(ids||[]).map(id=>String(id||'')).filter(Boolean));
+    if(!targetIds.size)return Promise.resolve();
+    const keepTaskPopups=Boolean(options&&options.keepTaskPopups===true);
+    if(!keepTaskPopups)for(const id of targetIds)dismissTaskPopups(scope,id);
+    try{
+      const container=typeof navigator!=='undefined'?navigator.serviceWorker:null;
+      if(!container||typeof container.getRegistration!=='function')return Promise.resolve();
+      return Promise.resolve(container.getRegistration()).then(async reg=>{
+        if(!reg||typeof reg.getNotifications!=='function')return;
+        const notes=await reg.getNotifications();
+        const prefix='tailai:'+scope+':';
+        for(const note of notes||[]){
+          const noteData=note?.data||{};
+          const sameTarget=noteData.scope===scope&&targetIds.has(String(noteData.id||''));
+          let sameTag=false;
+          const tag=String(note?.tag||'');
+          if(!sameTarget&&tag.startsWith(prefix)){
+            for(const id of targetIds){
+              if(tag.startsWith(prefix+id+':')){sameTag=true;break;}
+            }
+          }
+          if(sameTarget||sameTag){
+            const shownAt=Number(note?.data?.shownAt||0);
+            const ageMs=Number.isFinite(shownAt)&&shownAt>0?Math.max(0,Date.now()-shownAt):Infinity;
+            if(!options?.immediate&&ageMs<SYSTEM_NOTIFY_BANNER_GRACE_MS){
+              const t=setTimeout(()=>{try{note?.close?.();}catch(_){}},SYSTEM_NOTIFY_BANNER_GRACE_MS-ageMs);
+              t?.unref?.();
+            }else{
+              try{note?.close?.();}catch(_){}
+            }
+          }
+        }
+      }).catch(()=>{});
+    }catch(_){
+      return Promise.resolve();
+    }
+  }
+  function closeSystemNotificationsForTarget(scope,id,options={}){
+    return closeSystemNotificationsForTargets(scope,[id],options);
+  }
   const swSystemNotifiedAt=new Map();
   function noteSystemNotified(scope,id){
     const key=scope+':'+id;
@@ -7732,8 +7896,23 @@
     return false;
   }
   function buildSystemNotifyTag(scope,id,thread,finished,fallbackKey){
-    if(scope==='cloud'&&thread?.last_msg_id!=null&&finished)return 'tailai:cloud:'+id+':msg:'+thread.last_msg_id+':'+finished;
-    return fallbackKey;
+    if(scope==='cloud'&&thread?.last_msg_id!=null&&finished){
+      const status=finished==='needs_confirm'
+        ? (thread?.last_status&&['done','error','interrupted','failed'].includes(thread.last_status)?thread.last_status:'done')
+        : finished;
+      return 'tailai:cloud:'+id+':msg:'+thread.last_msg_id+':'+status;
+    }
+    let token=String(fallbackKey ?? finished ?? 'done');
+    try{
+      const parsed=JSON.parse(token);
+      if(Array.isArray(parsed)&&parsed.length>=3)token=String(parsed[2]);
+    }catch(_){}
+    if(scope==='pc'){
+      const tokenPrefix='pc:'+id+':';
+      if(token.startsWith(tokenPrefix))token=token.slice(tokenPrefix.length);
+      return 'tailai:pc:'+id+':pc:'+id+':'+token;
+    }
+    return 'tailai:'+scope+':'+id+':'+token;
   }
   function hasActiveLocalWebPush(kind,scope){
     const config=state.pushConfig;
@@ -7786,8 +7965,8 @@
     document.addEventListener('visibilitychange',sync);sync();return true;
   }
   function notifyInbox(thread,finished,scope='cloud'){
+    if(!thread?.id||thread.running||(scope==='cloud' && isThreadArchived(thread.id))||!['done','needs_confirm','error','interrupted','failed'].includes(finished))return;
     const interrupted=scope==='cloud'&&isInterruptedInboxThread(thread);
-    if(!thread?.id||thread.running||(scope==='cloud' && isThreadArchived(thread.id))||(!interrupted&&!['done','needs_confirm','error','interrupted','failed'].includes(finished)))return;
     const {id}=thread, error=interrupted||['error','interrupted','failed'].includes(finished);
     const kind=error?'error':finished==='needs_confirm'||inferredInbox(thread)?.kind==='needs_confirm'?'needs_confirm':'done';
     const label={done:'任务已完成',needs_confirm:'任务已完成 · 待确认',error:'任务异常中断'}[kind];
@@ -7796,6 +7975,15 @@
     const tokens=[thread.taskRun,thread.last_msg_id,thread.last_done_at].filter(token=>token!=null);
     if(!tokens.length)tokens.push(thread.updated_at);
     const keys=tokens.map(token=>JSON.stringify([scope,id,token]));
+    if(scope==='cloud'){
+      const acked=localAckMatches({...thread,thread_id:id});
+      const serverRead=thread.unread_done!==undefined&&thread.unread_done!==null&&Number(thread.unread_done)===0;
+      if(acked||serverRead){
+        keys.forEach(key=>rememberTask(notifiedInbox,key));
+        closeSystemNotificationsForTarget('cloud',id);
+        return;
+      }
+    }
     if(keys.some(key=>notifiedInbox.has(key)||notifiedPopup.has(key)))return;
     if(hasRecentSystemNotify(scope,id)){keys.forEach(key=>rememberTask(notifiedInbox,key));return;}
     function showFallbackCard(){
@@ -7812,8 +8000,9 @@
       const options={body:[summary,duration].filter(Boolean).join(' · '),icon:'/static/apple-touch-icon.png',tag,data:{scope,id}};
       if(typeof sendNativeShellNotify==='function'&&sendNativeShellNotify({title:heading,body:options.body,scope,id})){
         keys.forEach(key=>rememberTask(notifiedInbox,key));
-        return;
+        return true;
       }
+      if(hasActiveLocalWebPush(kind,scope)){keys.forEach(key=>rememberTask(notifiedInbox,key));return;}
       if(typeof Notification!=='undefined'&&Notification.permission==='granted'){
         keys.forEach(key=>rememberTask(notifiedInbox,key));
         try{
@@ -7822,7 +8011,7 @@
           return;
         }catch{
           const ready=typeof navigator!=='undefined'&&navigator.serviceWorker?.ready;
-          const fallbackToCard=()=>{keys.forEach(key=>notifiedInbox.delete(key));showFallbackCard();};
+          const fallbackToCard=()=>{keys.forEach(key=>notifiedInbox.delete(key));persistNotifiedInbox();showFallbackCard();};
           if(ready&&typeof ready.then==='function'){
             ready.then(reg=>{if(typeof reg?.showNotification!=='function')throw Error('no showNotification');return reg.showNotification(heading,options);}).catch(fallbackToCard);
             return;
@@ -18498,10 +18687,10 @@ function thinkingFoldIsFollowing(isFollowing) {
   function gatewayNumber(n, format = String) {
     return Number.isFinite(n) ? format(n) : '—';
   }
-  function gatewayHealth(health = {}) {
-    return [['正常', health.normal], ['限流', health.ratelimit], ['过载', health.overload],
-      ['异常', health.error], ['实时 RPM', health.rpm]].map(([label, value]) =>
-      `<span class="gw-chip">${label} ${gatewayNumber(value)}</span>`).join('');
+  function gatewayDot(gateway) {
+    const status = !gateway ? '待发现' : gateway.ok ? '在线' : gateway.partial ? '部分可用' : '离线';
+    const tone = gateway?.ok ? ' is-online' : gateway ? ' is-warn' : '';
+    return `<span class="gw-dot${tone}" role="img" aria-label="${status}" title="${status}"></span>`;
   }
   const gatewayKeyStatus = key => key.off ? '已停用' : '已启用';
   function gatewayKeyLabel(key) {
@@ -18510,51 +18699,209 @@ function thinkingFoldIsFollowing(isFollowing) {
   function gatewayDefaultProtocol(group) {
     return group?.platform?.toLowerCase() === 'anthropic' ? 'anthropic' : 'openai';
   }
+  function gatewayGroupLabel(group) {
+    const base = [group?.name || group?.id || '未命名分组', group?.platform || '未知平台', `${gatewayNumber(group?.rate_multiplier)}×`].join(' · ');
+    return group?.status && group.status !== 'active' ? `${base}（未激活）` : base;
+  }
+  function gatewaySegment(name, choices, current, ariaLabel) {
+    const values = choices.map(([value]) => value);
+    const selected = values.includes(current) ? current : values[0];
+    return `<div class="gw-seg" role="radiogroup" aria-label="${escapeHtml(ariaLabel)}" data-mc-no-slider>${choices.map(([value, text]) =>
+      `<label class="gw-seg-item"><input class="sr-only-radio" type="radio" name="${escapeHtml(name)}" value="${escapeHtml(value)}" ${value === selected ? 'checked' : ''}><span>${escapeHtml(text)}</span></label>`
+    ).join('')}</div>`;
+  }
+  function gatewayEndpointBar(localUrl, publicUrl, mode) {
+    const url = mode === 'public' ? publicUrl : localUrl;
+    return `<div class="gw-endpoint-bar" data-gw-endpoint-bar data-gw-local-url="${escapeHtml(localUrl)}" data-gw-public-url="${escapeHtml(publicUrl)}">
+      <code class="gw-endpoint-url mono" title="${escapeHtml(url)}">${escapeHtml(url)}</code>
+      <button type="button" class="copy-btn gw-copy-btn" data-gw-copy-url="${escapeHtml(url)}">复制</button>
+    </div>`;
+  }
+  function isBuiltinGatewayVisible(kind, row, hasImportedOverride = null) {
+    if (!row) return false;
+    if (row.ok === true || row.configured === true || Number(row.imported_count || 0) > 0) return true;
+    return Boolean(hasImportedOverride ?? hasImportedGatewayProvider(kind));
+  }
   function renderGatewayDiscover() {
     const data = state.gatewayDiscover, mag = data?.magpie, sub = data?.sub2api;
     const generic = (Array.isArray(data?.generic) ? data.generic : []).filter(item => item && item.id);
-    const plugin = data?.plugin_config || {};
+    const plugin = data?.plugin_config || state.gatewayPluginConfig || {};
     const keys = mag?.caller_keys || [], groups = sub?.groups || [];
-    const md = state.gatewayMagpieDraft, sd = state.gatewaySubDraft;
+    const md = state.gatewayMagpieDraft || {}, sd = state.gatewaySubDraft || {};
     const selectedKey = keys.find(k => k.id === md.key_id) || keys[0];
     const group = groups.find(g => g.id === sd.group_id) || groups[0];
-    const reuse = state.customProviders.filter(p => p.has_key && p.id !== officialId);
+    const reuse = (state.customProviders || []).filter(p => p.has_key && p.id !== officialId);
     const reusable = reuse.find(p => p.id === sd.reuse_provider_id);
-    const panelOk = mag || sub ? !!(mag?.ok && sub?.ok) : null;
-    const overall = data ? {ok: panelOk === null ? generic.every(item => item.ok) : !!(panelOk && generic.every(item => item.ok)),
-      partial: !!(mag?.ok || sub?.ok || mag?.partial || sub?.partial || generic.some(item => item.ok))} : null;
+    const showMag = data ? isBuiltinGatewayVisible('magpie', mag) : false;
+    const showSub = data ? isBuiltinGatewayVisible('sub2api', sub) : false;
+    const showGeneric = generic.length > 0;
+    const visibleTabs = data ? ['magpie', 'sub2api', 'generic'].filter(kind =>
+      kind === 'magpie' ? showMag : kind === 'sub2api' ? showSub : showGeneric) : [];
+    const visibleStatuses = [];
+    if (showMag) visibleStatuses.push(mag);
+    if (showSub) visibleStatuses.push(sub);
+    if (showGeneric) visibleStatuses.push(...generic);
+    const overall = data && visibleTabs.length
+      ? {ok: visibleStatuses.every(s => s.ok), partial: visibleStatuses.some(s => s.ok || s.partial)}
+      : null;
+    const overallHtml = data && !visibleTabs.length
+      ? '<span class="gw-status is-idle">未发现</span>'
+      : gatewayStatus(overall);
     const err = g => g?.error ? `<p class="gw-notice">${escapeHtml(g.error)}</p>` : '';
-    const localEntry = plugin.sub2api_local_url || '127.0.0.1:8080/v1';
-    const publicEntry = plugin.sub2api_public_url || 'api.example.com/v1';
     const protocolLabel = protocol => gatewayProtocols.find(([id]) => id === normalizeGatewayProtocol(protocol))?.[1] || 'OpenAI /v1';
-    const genericCards = generic.map(item => `<article class="gw-block gw-generic-card">
-        <div class="gw-heading"><h5>${escapeHtml(item.name || item.id)}</h5>${gatewayStatus({ok: item.ok})}</div>
-        <p class="quota-note mono">${escapeHtml(item.url || '')}</p>
-        <p class="quota-note">${gatewayNumber(item.model_count)} 个模型 · ${escapeHtml(protocolLabel(item.protocol))}${positive(item.imported_count) > 0 ? ` · 已导入 ${gatewayNumber(item.imported_count)} 个渠道` : ''}</p>
-        ${item.error ? `<p class="gw-notice">${escapeHtml(item.error)}</p>` : ''}
+    const protocolIds = gatewayProtocols.map(([id]) => id);
+    const pickProtocol = value => {
+      const normalized = normalizeGatewayProtocol(value);
+      return protocolIds.includes(normalized) ? normalized : 'openai';
+    };
+    const magpieLocalUrl = String(mag?.local_url || plugin.magpie_url || 'http://127.0.0.1:3425/v1');
+    const magpiePublicUrl = String(plugin.magpie_public_url || 'https://magpie.example.com/v1');
+    const sub2LocalUrl = String(plugin.sub2api_local_url || 'http://127.0.0.1:8080/v1');
+    const sub2PublicUrl = String(plugin.sub2api_public_url || 'https://api.example.com/v1');
+    const magEndpoint = md.endpoint_mode === 'public' ? 'public' : 'local';
+    const magPublicShareHint = Boolean(mag?.ok && (mag?.lan === false || mag?.tunnels === false));
+    const subEndpoint = sd.endpoint_mode === 'public' ? 'public' : 'local';
+    const subKeySource = sd.key_source === 'reuse' ? 'reuse' : 'new';
+    const magProtocol = pickProtocol(md.protocol);
+    const subProtocol = pickProtocol(group && sd.group_id === group.id && sd.protocol ? sd.protocol : gatewayDefaultProtocol(group));
+    let activeTab = '';
+    if (visibleTabs.length) {
+      activeTab = visibleTabs.includes(state.gatewayDiscoverTab) ? state.gatewayDiscoverTab : visibleTabs[0];
+      if (state.gatewayDiscoverTab !== activeTab) state.gatewayDiscoverTab = activeTab;
+    }
+    const feedback = state.gatewayError || (state.gatewayBusy ? '正在处理…' : state.gatewayDiscoverLoading ? '正在发现网关…' : '');
+    const discovering = state.gatewayBusy || state.gatewayDiscoverLoading;
+    const magSummary = [`${gatewayNumber(mag?.model_count)} 个模型`, `${keys.length} 个密钥`,
+      positive(mag?.group_count) > 0 ? `${gatewayNumber(mag.group_count)} 个分组` : ''].filter(Boolean).join(' · ');
+    const health = sub?.health || {};
+    const healthSummary = [Number.isFinite(health.normal) ? `正常 ${gatewayNumber(health.normal)}` : '',
+      Number.isFinite(health.rpm) ? `实时 ${gatewayNumber(health.rpm)} RPM` : '实时 RPM —'].filter(Boolean).join(' · ');
+    const healthAlerts = [['限流', health.ratelimit, 'is-warn'], ['过载', health.overload, 'is-warn'], ['异常', health.error, 'is-err']]
+      .filter(([, n]) => positive(n) > 0);
+    const healthAlertHtml = healthAlerts.map(([label, n, tone]) =>
+      `<span class="gw-health-alert ${tone}">${label} ${gatewayNumber(n)}</span>`).join('');
+    const subAnomalies = healthAlerts.reduce((sum, [, n]) => sum + positive(n), 0);
+    const magKeysField = keys.length
+      ? `<select name="key_id" class="clean-input gw-select">${keys.map(k =>
+          `<option value="${escapeHtml(k.id)}" ${selectedKey && k.id === selectedKey.id ? 'selected' : ''}>${escapeHtml(gatewayKeyLabel(k))}</option>`).join('')}</select>`
+      : '<span class="gw-muted">暂无可导入的调用密钥</span>';
+    const subGroupsField = groups.length
+      ? `<select name="group_id" class="clean-input gw-select">${groups.map(g =>
+          `<option value="${escapeHtml(g.id)}" ${group && g.id === group.id ? 'selected' : ''}>${escapeHtml(gatewayGroupLabel(g))}</option>`).join('')}</select>`
+      : '<span class="gw-muted">暂无可导入的分组</span>';
+    const reuseField = reuse.length
+      ? `<select name="reuse_provider_id" class="clean-input gw-select">${reuse.map(p =>
+          `<option value="${escapeHtml(p.id)}" ${reusable && p.id === reusable.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select>`
+      : '<span class="gw-muted">暂无带 Key 的自定义渠道</span>';
+    const genericRows = generic.map(item => `<div class="gw-generic-row">
+        <div class="gw-generic-main">
+          <div class="gw-generic-title">${gatewayDot({ok: item.ok})}<strong>${escapeHtml(item.name || item.id)}</strong></div>
+          <code class="gw-generic-url mono" title="${escapeHtml(item.url || '')}">${escapeHtml(item.url || '')}</code>
+          <span class="gw-generic-meta">${gatewayNumber(item.model_count)} 个模型 · ${escapeHtml(protocolLabel(item.protocol))}${positive(item.imported_count) > 0 ? ` · 已导入 ${gatewayNumber(item.imported_count)} 个渠道` : ''}</span>
+          ${item.error ? `<p class="gw-notice">${escapeHtml(item.error)}</p>` : ''}
+        </div>
         <button type="button" class="soft-btn is-sm" data-gw-import-local="${escapeHtml(item.id)}" ${state.gatewayBusy ? 'disabled' : ''}>一键导入</button>
-      </article>`).join('');
-    return `<div class="gw-heading"><h4>本机网关对接</h4>${gatewayStatus(overall)}
-      <button type="button" class="soft-btn is-sm" data-gw-action="discover" ${state.gatewayBusy || state.gatewayDiscoverLoading ? 'disabled' : ''}>↻ 发现/刷新</button></div>
-      <div class="gw-feedback" role="status">${escapeHtml(state.gatewayError || (state.gatewayBusy ? '正在处理…' : state.gatewayDiscoverLoading ? '正在发现网关…' : ''))}</div>
-      ${data ? `<div class="gw-columns">
-        <form class="gw-block" data-gw-form="magpie"><div class="gw-heading"><h5>Magpie</h5>${gatewayStatus(mag)}</div>
-          <p class="quota-note">${gatewayNumber(mag?.model_count)} 个模型 · ${gatewayNumber(mag?.group_count)} 个分组</p>${err(mag)}
-          ${keys.length ? gatewayChoices('调用密钥', 'key_id', keys.map(k => [k.id, gatewayKeyLabel(k)]), selectedKey.id) : '<p class="quota-note">暂无可导入的调用密钥</p>'}
-          ${gatewayChoices('协议', 'protocol', gatewayProtocols, md.protocol)}
-          <button class="solid-btn" ${!selectedKey || state.gatewayBusy ? 'disabled' : ''}>一键导入 Magpie</button></form>
-        <form class="gw-block" data-gw-form="sub2api"><div class="gw-heading"><h5>Sub2API</h5>${gatewayStatus(sub)}</div>
-          <div class="gw-chips">${gatewayHealth(sub?.health)}</div>${err(sub)}
-          ${groups.length ? gatewayChoices('分组', 'group_id', groups.map(g => [g.id, `${g.name} · ${g.platform || '未知平台'} · ${g.status || '未知状态'} · ${gatewayNumber(g.rate_multiplier)}×`]), group.id) : '<p class="quota-note">暂无可导入的分组</p>'}
-          ${gatewayChoices('入口', 'endpoint_mode', [['local', `本机直连 ${localEntry}`], ['public', `公网 ${publicEntry}`]], sd.endpoint_mode)}
-          ${gatewayChoices('协议', 'protocol', gatewayProtocols, group && sd.group_id === group.id && sd.protocol || gatewayDefaultProtocol(group))}
-          ${gatewayChoices('Key 来源', 'key_source', [['new', '输入新 Key'], ['reuse', '复用已有渠道']], sd.key_source)}
-          <div data-gw-key="reuse" ${sd.key_source !== 'reuse' ? 'hidden' : ''}>${reuse.length ? gatewayChoices('复用渠道', 'reuse_provider_id', reuse.map(p => [p.id, p.name]), reusable?.id) : '<p class="quota-note">暂无带 Key 的自定义渠道</p>'}</div>
-          <label data-gw-key="new" ${sd.key_source !== 'new' ? 'hidden' : ''}><span class="field-label">Sub2API Key</span><input name="api_key" type="password" class="clean-input" autocomplete="new-password" ${sd.key_source === 'new' ? 'required' : 'disabled'}></label>
-          <button class="solid-btn" ${!group || state.gatewayBusy ? 'disabled' : ''}>一键导入 Sub2API</button></form>
-      </div>` : ''}
-      ${generic.length ? `<div class="gw-generic-list"><div class="gw-heading"><h5>通用本机网关</h5><small>${generic.length} 个已启用</small></div>
-        <div class="gw-columns">${genericCards}</div></div>` : ''}`;
+      </div>`).join('');
+    const magTab = `<button type="button" class="gw-tab${activeTab === 'magpie' ? ' is-active' : ''}" role="tab" id="gwTabMagpie" data-gw-tab="magpie" aria-selected="${activeTab === 'magpie'}" aria-controls="gwPanelMagpie" tabindex="${activeTab === 'magpie' ? '0' : '-1'}"><span>Magpie</span>${gatewayDot(mag)}</button>`;
+    const subTab = `<button type="button" class="gw-tab${activeTab === 'sub2api' ? ' is-active' : ''}" role="tab" id="gwTabSub2api" data-gw-tab="sub2api" aria-selected="${activeTab === 'sub2api'}" aria-controls="gwPanelSub2api" tabindex="${activeTab === 'sub2api' ? '0' : '-1'}"><span>Sub2API</span>${gatewayDot(sub)}${subAnomalies > 0 ? `<span class="gw-tab-badge" title="限流 / 过载 / 异常合计">${gatewayNumber(subAnomalies)}</span>` : ''}</button>`;
+    const genericTab = `<button type="button" class="gw-tab${activeTab === 'generic' ? ' is-active' : ''}" role="tab" id="gwTabGeneric" data-gw-tab="generic" aria-selected="${activeTab === 'generic'}" aria-controls="gwPanelGeneric" tabindex="${activeTab === 'generic' ? '0' : '-1'}"><span>通用网关</span><span class="gw-tab-count">${gatewayNumber(generic.length)}</span></button>`;
+    const tabs = visibleTabs.length ? `<div class="gw-tabs" role="tablist" aria-label="本机网关类型" data-mc-no-slider>
+        ${showMag ? magTab : ''}${showSub ? subTab : ''}${showGeneric ? genericTab : ''}
+      </div>` : '';
+    const magPanel = `<form class="gw-panel" data-gw-form="magpie" data-gw-panel="magpie" id="gwPanelMagpie" role="tabpanel" aria-labelledby="gwTabMagpie" ${activeTab === 'magpie' ? '' : 'hidden'}>
+        <div class="gw-panel-head">
+          <div class="gw-panel-title"><h5>Magpie</h5>${gatewayDot(mag)}</div>
+          <div class="gw-panel-meta">${magSummary}</div>
+        </div>
+        ${err(mag)}
+        <div class="gw-form-grid">
+          <label class="gw-field-row">
+            <span class="gw-field-label">调用密钥</span>
+            <span class="gw-field-control">${magKeysField}</span>
+          </label>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接入入口</span>
+            <div class="gw-field-control">
+              ${gatewaySegment('endpoint_mode', [['local', '本机直连'], ['public', '公网地址']], magEndpoint, 'Magpie 接入入口')}
+              ${gatewayEndpointBar(magpieLocalUrl, magpiePublicUrl, magEndpoint)}
+              ${magPublicShareHint ? `<p class="gw-notice" data-gw-public-share-hint="magpie"${magEndpoint === 'public' ? '' : ' hidden'}>当前 Magpie 未开启共享或隧道，公网地址可能返回 403；建议改用本机直连，或在 Magpie「网络与共享」中开启共享。</p>` : ''}
+            </div>
+          </div>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接口协议</span>
+            <div class="gw-field-control">${gatewaySegment('protocol', gatewayProtocols, magProtocol, 'Magpie 接口协议')}</div>
+          </div>
+        </div>
+        <div class="gw-panel-foot">
+          ${positive(mag?.imported_count) > 0 ? `<span class="gw-panel-foot-note">已导入 ${gatewayNumber(mag.imported_count)} 个渠道</span>` : ''}
+          <button class="solid-btn" ${!selectedKey || state.gatewayBusy ? 'disabled' : ''}>一键导入 Magpie</button>
+        </div>
+      </form>`;
+    const subPanel = `<form class="gw-panel" data-gw-form="sub2api" data-gw-panel="sub2api" id="gwPanelSub2api" role="tabpanel" aria-labelledby="gwTabSub2api" ${activeTab === 'sub2api' ? '' : 'hidden'}>
+        <div class="gw-panel-head">
+          <div class="gw-panel-title"><h5>Sub2API</h5>${gatewayDot(sub)}</div>
+          <div class="gw-panel-meta"><span class="gw-health-summary">${healthSummary}</span>${healthAlertHtml}</div>
+        </div>
+        ${err(sub)}
+        <div class="gw-form-grid">
+          <label class="gw-field-row">
+            <span class="gw-field-label">渠道分组</span>
+            <span class="gw-field-control">${subGroupsField}</span>
+          </label>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接入入口</span>
+            <div class="gw-field-control">
+              ${gatewaySegment('endpoint_mode', [['local', '本机直连'], ['public', '公网地址']], subEndpoint, 'Sub2API 接入入口')}
+              ${gatewayEndpointBar(sub2LocalUrl, sub2PublicUrl, subEndpoint)}
+            </div>
+          </div>
+          <div class="gw-field-row">
+            <span class="gw-field-label">接口协议</span>
+            <div class="gw-field-control">${gatewaySegment('protocol', gatewayProtocols, subProtocol, 'Sub2API 接口协议')}</div>
+          </div>
+          <div class="gw-field-row">
+            <span class="gw-field-label">密钥来源</span>
+            <div class="gw-field-control">${gatewaySegment('key_source', [['new', '输入新 Key'], ['reuse', '复用已有渠道']], subKeySource, 'Sub2API 密钥来源')}</div>
+          </div>
+          <label class="gw-field-row" data-gw-key="new" ${subKeySource !== 'new' ? 'hidden' : ''}>
+            <span class="gw-field-label">API Key</span>
+            <span class="gw-field-control"><input name="api_key" type="password" class="clean-input" autocomplete="new-password" placeholder="粘贴 Sub2API Key" ${subKeySource === 'new' ? 'required' : 'disabled'}></span>
+          </label>
+          <label class="gw-field-row" data-gw-key="reuse" ${subKeySource !== 'reuse' ? 'hidden' : ''}>
+            <span class="gw-field-label">复用渠道</span>
+            <span class="gw-field-control">${reuseField}</span>
+          </label>
+        </div>
+        <div class="gw-panel-foot">
+          ${positive(sub?.imported_count) > 0 ? `<span class="gw-panel-foot-note">已导入 ${gatewayNumber(sub.imported_count)} 个渠道</span>` : ''}
+          <button class="solid-btn" ${!group || state.gatewayBusy ? 'disabled' : ''}>一键导入 Sub2API</button>
+        </div>
+      </form>`;
+    const genericPanel = generic.length ? `<div class="gw-panel gw-generic-panel" data-gw-panel="generic" id="gwPanelGeneric" role="tabpanel" aria-labelledby="gwTabGeneric" ${activeTab === 'generic' ? '' : 'hidden'}>
+        <div class="gw-generic-list">${genericRows}</div>
+      </div>` : '';
+    const emptyState = `<p class="gw-muted gw-discover-empty">未检测到本机网关。若本机运行 Ollama、LM Studio 或独立 Magpie，可在下方「通用本机网关配置」添加；若接入自托管面板，可在「插件配置」填写地址后点击「发现/刷新」。</p>`;
+    return `<div class="gw-discover">
+      <div class="gw-discover-head">
+        <div class="gw-discover-title"><h4>本机网关对接</h4>${overallHtml}</div>
+        <button type="button" class="soft-btn is-sm gw-discover-btn" data-gw-action="discover" ${discovering ? 'disabled' : ''}>${discovering ? '发现中…' : '↻ 发现/刷新'}</button>
+      </div>
+      <div class="gw-feedback" role="status">${escapeHtml(feedback)}</div>
+      ${data ? (visibleTabs.length ? `${tabs}
+      <div class="gw-surface">${showMag ? magPanel : ''}${showSub ? subPanel : ''}${genericPanel}</div>` : emptyState) : ''}
+    </div>`;
+  }
+  if (typeof syncGatewayEndpointPreview === 'function' && !syncGatewayEndpointPreview.__gwShareHintWrapped) {
+    const originalSyncGatewayEndpointPreview = syncGatewayEndpointPreview;
+    syncGatewayEndpointPreview = function (form) {
+      originalSyncGatewayEndpointPreview(form);
+      if (form?.dataset?.gwForm !== 'magpie') return;
+      const hint = form.querySelector?.('[data-gw-public-share-hint="magpie"]');
+      if (!hint) return;
+      const mode = (form.elements?.endpoint_mode && form.elements.endpoint_mode.value) || 'local';
+      hint.hidden = mode !== 'public';
+    };
+    syncGatewayEndpointPreview.__gwShareHintWrapped = true;
   }
   function renderGatewayBindings(p) {
     const badges = [];
@@ -18603,8 +18950,8 @@ function thinkingFoldIsFollowing(isFollowing) {
     const {sub2api: sub, magpie: mag} = gateways;
     const generic = (Array.isArray(gateways.generic) ? gateways.generic : []).filter(item => item && item.id);
     const showAll = showLocalGatewaysEnabled();
-    const showSub = Boolean(sub) && (showAll || Number(sub.imported_count || 0) > 0 || hasImportedGatewayProvider('sub2api'));
-    const showMag = Boolean(mag) && (showAll || Number(mag.imported_count || 0) > 0 || hasImportedGatewayProvider('magpie'));
+    const showSub = Boolean(sub) && (Number(sub.imported_count || 0) > 0 || hasImportedGatewayProvider('sub2api') || (showAll && (sub.ok === true || sub.configured === true)));
+    const showMag = Boolean(mag) && (Number(mag.imported_count || 0) > 0 || hasImportedGatewayProvider('magpie') || (showAll && (mag.ok === true || mag.configured === true)));
     if (!showSub && !showMag && !generic.length) return '';
     const health = sub?.health || {}, st = sub?.today || {}, mt = mag?.today || {};
     const counts = value => gatewayNumber(value, n => n.toLocaleString('en-US'));
@@ -28906,6 +29253,86 @@ function thinkingFoldIsFollowing(isFollowing) {
     }
     return {reasonCode:'push_bridge_pending',reasonText:'推送模块正在加载',deviceLabel:'当前设备',platform:'unknown'};
   }
+  let pushDeviceIdFallback = '';
+  function getLocalPushDeviceId() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const stored = localStorage.getItem('tailai_push_device_id');
+        if (stored && String(stored).trim()) return String(stored).trim();
+      }
+    } catch (_) {}
+    if (!pushDeviceIdFallback) {
+      try {
+        const cryptoObj = typeof crypto !== 'undefined' ? crypto : (typeof window !== 'undefined' ? window.crypto : null);
+        const randomId = cryptoObj && typeof cryptoObj.randomUUID === 'function' ? cryptoObj.randomUUID() : '';
+        pushDeviceIdFallback = randomId || ('pushdev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
+      } catch (_) {
+        pushDeviceIdFallback = 'pushdev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+      }
+    }
+    try {
+      if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+        localStorage.setItem('tailai_push_device_id', pushDeviceIdFallback);
+      }
+    } catch (_) {}
+    return pushDeviceIdFallback;
+  }
+  async function computePushEndpointHash(endpoint) {
+    const text = String(endpoint || '');
+    if (!text) return '';
+    try {
+      const cryptoObj = typeof crypto !== 'undefined' ? crypto : (typeof window !== 'undefined' ? window.crypto : null);
+      const subtle = cryptoObj && cryptoObj.subtle;
+      if (!subtle || typeof subtle.digest !== 'function' || typeof TextEncoder !== 'function') return '';
+      const digest = await subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('').slice(0, 16);
+    } catch (_) {
+      return '';
+    }
+  }
+  let pushStateHydratePromise = null;
+  function ensurePushStateHydrated() {
+    if (pushStateHydratePromise) return pushStateHydratePromise;
+    let eligible = false;
+    try {
+      const nav = typeof navigator !== 'undefined' ? navigator : (typeof window !== 'undefined' ? window.navigator : null);
+      const notificationCtor = typeof Notification !== 'undefined' ? Notification : (typeof window !== 'undefined' ? window.Notification : undefined);
+      const fetchFn = typeof fetch === 'function' ? fetch : (typeof window !== 'undefined' && typeof window.fetch === 'function' ? window.fetch : null);
+      eligible = typeof window !== 'undefined' && Boolean(window)
+        && Boolean(nav?.serviceWorker)
+        && notificationCtor?.permission === 'granted'
+        && typeof fetchFn === 'function';
+    } catch (_) {
+      eligible = false;
+    }
+    if (!eligible) return Promise.resolve(state.pushConfig || null);
+    pushStateHydratePromise = (async () => {
+      try {
+        let subscription = null;
+        try {
+          const nav = typeof navigator !== 'undefined' ? navigator : window.navigator;
+          const container = nav.serviceWorker;
+          let registration;
+          if (typeof container.getRegistration === 'function') registration = await container.getRegistration();
+          else if (typeof container.ready?.then === 'function') registration = await container.ready;
+          if (typeof registration?.pushManager?.getSubscription === 'function') subscription = await registration.pushManager.getSubscription();
+        } catch (_) {}
+        const endpoint = typeof subscription?.endpoint === 'string' ? subscription.endpoint : '';
+        state.localPushEndpoint = endpoint;
+        state.localPushEndpointHash = endpoint ? await computePushEndpointHash(endpoint) : '';
+        try {
+          const fetchFn = typeof fetch === 'function' ? fetch : window.fetch;
+          const resp = await fetchFn('/api/push/config', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } });
+          if (resp && resp.ok !== false) {
+            const data = await resp.json().catch(() => null);
+            if (data && typeof data === 'object' && !Array.isArray(data)) state.pushConfig = data;
+          }
+        } catch (_) {}
+      } catch (_) {}
+      return state.pushConfig || null;
+    })();
+    return pushStateHydratePromise;
+  }
   function pushLocalSubscription(config){
     const subscriptions=(Array.isArray(config.subscriptions)?config.subscriptions:[]).filter(Boolean);
     let localSubId=String(state.localPushSubId || '');
@@ -28920,6 +29347,16 @@ function thinkingFoldIsFollowing(isFollowing) {
     if(local){
       const exact=subscriptions.find(item=>item.endpoint===local || item.endpoint_full===local);
       if(exact)return exact;
+    }
+    const localHash=String(state.localPushEndpointHash || '');
+    if(localHash){
+      const byHash=subscriptions.find(item=>String(item.endpoint_hash || '')===localHash);
+      if(byHash)return byHash;
+    }
+    const deviceId=getLocalPushDeviceId();
+    if(deviceId){
+      const byDevice=subscriptions.find(item=>String(item.device_id || '')===deviceId);
+      if(byDevice)return byDevice;
     }
     const hosts=subscriptions.filter(item=>item.endpoint_host && local.includes(item.endpoint_host));
     if(!localSubId && local && hosts.length===1)return hosts[0];
@@ -33982,13 +34419,26 @@ function thinkingFoldIsFollowing(isFollowing) {
     }
   }
   window.TailAIOverviewExtras = { formatHostMetricsSummary, renderSubagentTreeHtml };
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const schedulePushHydrate = () => {
+      const run = () => { try { void ensurePushStateHydrated(); } catch (_) {} };
+      try {
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 3000 });
+        else if (typeof setTimeout === 'function') setTimeout(run, 1500);
+      } catch (_) {}
+    };
+    try {
+      if (document.readyState === 'loading' && typeof document.addEventListener === 'function') document.addEventListener('DOMContentLoaded', schedulePushHydrate, { once: true });
+      else schedulePushHydrate();
+    } catch (_) {}
+  }
   const V2_TAB_META = {
     general: { title: '工作台', desc: '推荐设置、侧栏分组、底栏监控、外链别名与终端快捷登录', icon: 'sliders', domain: 'preferences' },
     appearance: { title: '外观', desc: '界面主题、视觉风格、强调色与对话宽度', icon: 'palette', domain: 'preferences' },
     dialog: { title: '对话与思考', desc: '发送方式、思考过程、自动压缩、思考翻译与标题总结', icon: 'message', domain: 'preferences' },
     notify: { title: '提醒与推送', desc: '页面与桌面提醒、长任务催办阈值、Bark / Webhook 与后台推送', icon: 'bell', domain: 'preferences' },
     shortcuts: { title: '快捷键', desc: '全局与设置内常用快捷键速查', icon: 'keyboard', domain: 'preferences' },
-    security: { title: '安全与客户端', desc: '管理工作台、登录密码与访问控制、多端客户端下载与更新源', icon: 'shield', domain: 'preferences' },
+    security: { title: '安全与客户端', desc: '管理工作台、登录密码与访问控制、多端客户端与 Hub 服务端更新', icon: 'shield', domain: 'preferences' },
     agents: { title: '引擎与账号', desc: 'CLI 引擎登录、多账号池管理、额度用尽自动切号与并发保底', icon: 'cpu', domain: 'runtime' },
     model_api: { title: 'API 与网关', desc: '自定义 API 渠道、本机网关对接与模型能力单价覆盖', icon: 'key', domain: 'runtime' },
     extensions: { title: '技能与 MCP', desc: 'Skills 技能、MCP 服务器与插件扩展市场', icon: 'puzzle', domain: 'runtime' },
@@ -34088,6 +34538,7 @@ function thinkingFoldIsFollowing(isFollowing) {
     { tab: 'security', anchor: 'admin_panel', title: '管理工作台', desc: '在独立页面管理账号、节点订阅与服务状态', keywords: ['管理工作台', '管理台', '外链', '管理面板'] },
     { tab: 'security', anchor: 'security_access', title: '登录与访问控制', desc: '管理员用户名、密码、退出当前设备与注销全部公网设备', keywords: ['密码', '登录', '访问控制', '公网', '管理员', '注销', '退出登录', 'password', '账号与安全'] },
     { tab: 'security', anchor: 'client_apps', title: '客户端下载与更新源', desc: '多端客户端安装包、测试版通道与更新源配置', keywords: ['客户端', '下载', '更新源', '测试版', 'beta', '安装包', '多端'] },
+    { tab: 'security', anchor: 'hub_update', title: 'Hub 服务端更新', desc: '检查 GitHub Release 新版本、自动检查开关、自定义仓库与一键升级命令', keywords: ['Hub 更新', 'Hub 服务端更新', '服务端版本', '新版本提醒', 'GitHub Release', 'upgrade.sh', '升级命令', '服务端更新', '版本更新', '更新', '版本', 'Hub', 'GitHub', '升级', 'git pull', 'docker compose'] },
     { tab: 'agents', anchor: 'show_unauth_engines', title: '在选模菜单中显示未登录项', desc: '关闭后仅展示已完成登录或配置密钥的服务', keywords: ['未登录', '选模菜单', '显示未登录', 'show_unauth_engines'] },
     { tab: 'agents', anchor: 'auto_switch_account', title: '额度用尽自动切号', desc: '账号额度用完（如 429）时自动切换到同渠道其他有额度账号', keywords: ['自动切号', '429', '额度用尽', '限流', '切换账号', 'auto_switch_account'] },
     { tab: 'agents', anchor: 'prefer_expiring_credits', title: '积分制优先消耗即将到期账号', desc: '优先切换到最早到期且有余分的账号', keywords: ['即将到期', '积分', '到期账号', 'prefer_expiring_credits'] },
@@ -35021,6 +35472,199 @@ function thinkingFoldIsFollowing(isFollowing) {
         ${items}
       </section>`;
   }
+  function hubUpdateCardVersion(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    return /^v/i.test(raw) ? raw : `v${raw}`;
+  }
+  function hubUpdateCardSafeReleaseUrl(value) {
+    if (typeof hubUpdateSafeReleaseUrl === 'function') return hubUpdateSafeReleaseUrl(value);
+    const raw = String(value == null ? '' : value).trim();
+    return /^https:\/\/github\.com\//i.test(raw) ? raw : '';
+  }
+  function hubUpdateCardStatus(data, loading) {
+    if (loading) return { key: 'checking', label: '检查中…' };
+    if (!data) return { key: 'idle', label: '尚未检查' };
+    if (data.status === 'disabled') return { key: 'disabled', label: '未启用' };
+    if (data.status === 'offline') return { key: 'offline', label: '离线未检' };
+    if (data.status === 'rate_limited') return { key: 'error', label: 'GitHub 限流' };
+    if (data.status === 'not_found') return { key: 'error', label: '未找到仓库' };
+    if (data.status === 'error') return { key: 'error', label: '检查失败' };
+    if (data.has_update === true && data.latest_version) {
+      return { key: 'update', label: `发现新版本 ${hubUpdateCardVersion(data.latest_version)}` };
+    }
+    return { key: 'ok', label: '已是最新' };
+  }
+  function hubUpdateCardFormatCheckedAt(value) {
+    const ts = Number(value) || 0;
+    if (!ts) return '尚未检查';
+    const ms = ts < 1e12 ? ts * 1000 : ts;
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return '尚未检查';
+    try {
+      const formatted = new Intl.DateTimeFormat('zh-CN', {
+        timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hour12: false
+      }).format(date);
+      return `${formatted.replace(/\//g, '-')}（UTC+8）`;
+    } catch (_) {
+      const shifted = new Date(ms + 8 * 60 * 60 * 1000);
+      const pad = num => String(num).padStart(2, '0');
+      return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}（UTC+8）`;
+    }
+  }
+  function hubUpdateCardNotesLines(data) {
+    if (!data || typeof data !== 'object') return [];
+    const stripListPrefix = line => {
+      let s = String(line == null ? '' : line).trim();
+      while (/^(?:[-*•]+|\d+[.)])\s+/.test(s)) s = s.replace(/^(?:[-*•]+|\d+[.)])\s+/, '').trim();
+      return s;
+    };
+    const rawLines = Array.isArray(data.notes_lines) && data.notes_lines.length
+      ? data.notes_lines
+      : String(data.notes || '').split(/\r?\n/);
+    return rawLines.map(stripListPrefix).filter(Boolean);
+  }
+  function renderHubUpdateCardBodyHtml() {
+    const snapshot = (typeof getHubUpdateState === 'function' ? getHubUpdateState() : null) || {};
+    const data = snapshot.data && typeof snapshot.data === 'object' ? snapshot.data : null;
+    const loading = snapshot.loading === true;
+    const status = hubUpdateCardStatus(data, loading);
+    const current = hubUpdateCardVersion(data && data.current_version) || '—';
+    const latest = hubUpdateCardVersion(data && data.latest_version) || '—';
+    const checkedRaw = data && data.checked_at ? Number(data.checked_at) : (Number(snapshot.checkedAt) || 0);
+    const checkedText = hubUpdateCardFormatCheckedAt(checkedRaw);
+    const enabled = !data || data.enabled !== false;
+    const repo = String((data && data.github_repo) || '2094163043/CrewDeck');
+    const deployMode = String((data && data.deploy_mode) || 'archive');
+    const dismissedRaw = String(snapshot.dismissedVersion || (typeof getHubUpdateDismissedVersion === 'function' ? getHubUpdateDismissedVersion() : '') || '').trim();
+    const dismissed = dismissedRaw ? hubUpdateCardVersion(dismissedRaw) : '';
+    const commandsRaw = data && data.upgrade_commands && typeof data.upgrade_commands === 'object' ? data.upgrade_commands : {};
+    const commands = {
+      script: String(commandsRaw.script || '').trim() || 'bash scripts/upgrade.sh',
+      git: String(commandsRaw.git || '').trim() || 'git pull --ff-only && .venv/bin/pip install -r requirements.txt',
+      docker: String(commandsRaw.docker || '').trim() || 'docker compose pull && docker compose up -d'
+    };
+    const recommended = deployMode === 'docker' ? 'docker' : deployMode === 'git' ? 'git' : 'script';
+    const deployLabel = deployMode === 'docker' ? 'Docker' : deployMode === 'git' ? 'Git 源码' : '归档/脚本';
+    const notesLines = hubUpdateCardNotesLines(data);
+    const shownNotes = notesLines.slice(0, 20);
+    const notesHtml = shownNotes.length
+      ? `<ul class="hub-update-notes-list">${shownNotes.map(line => `<li>${escapeHtml(line)}</li>`).join('')}</ul>`
+      : '<p class="hub-update-notes-empty">暂无更新日志，可前往 GitHub Release 查看完整说明。</p>';
+    const moreNotes = notesLines.length > shownNotes.length
+      ? `<p class="hub-update-notes-more">其余 ${notesLines.length - shownNotes.length} 行请前往 GitHub Release 查看</p>` : '';
+    const fallbackRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? repo : '2094163043/CrewDeck';
+    const releaseUrl = hubUpdateCardSafeReleaseUrl(data && data.release_url) || `https://github.com/${fallbackRepo}/releases`;
+    const commandItems = [
+      ['script', '一键升级脚本', '适用于源码包 / 归档部署'],
+      ['git', '源码升级', '适用于 Git 克隆部署'],
+      ['docker', 'Docker 升级', '适用于 Docker Compose 部署']
+    ].map(([key, label, hint]) => {
+      const isRecommended = key === recommended;
+      return `<div class="hub-update-command${isRecommended ? ' is-recommended' : ''}" data-hub-update-item="${key}">
+        <div class="hub-update-command-head">
+          <strong>${escapeHtml(label)}</strong>
+          ${isRecommended ? '<span class="hub-update-recommend">推荐 · 当前部署方式</span>' : ''}
+          <span class="hub-update-command-hint">${escapeHtml(hint)}</span>
+          <button type="button" class="soft-btn is-sm hub-update-copy-btn" data-hub-update-copy="${key}">复制</button>
+        </div>
+        <pre class="hub-update-command-code"><code id="hubUpdateCommand-${key}">${escapeHtml(commands[key])}</code></pre>
+      </div>`;
+    }).join('');
+    const ignoredHtml = dismissed
+      ? `<div class="hub-update-ignored" id="hubUpdateIgnoredRow"><span>已忽略 ${escapeHtml(dismissed)}</span><button type="button" class="soft-btn is-xs" data-hub-update-action="restore-ignored">恢复提醒</button></div>`
+      : '';
+    const guideOpen = data && data.has_update === true ? ' open' : '';
+    const releaseName = data && data.release_name
+      ? data.release_name
+      : (data && data.latest_version ? hubUpdateCardVersion(data.latest_version) : '更新日志');
+    return `<div class="setting-card-head hub-update-head">
+      <div class="hub-update-heading">
+        <h4>Hub 服务端更新</h4>
+        <p class="hub-update-lead">检查 GitHub Release 上的 Hub 服务端新版本，开源下载到本地或自建部署也可及时收到升级提示。</p>
+      </div>
+      <div class="setting-card-actions hub-update-head-actions">
+        <span id="hubUpdateStatusBadge" class="hub-update-status is-${status.key}">${escapeHtml(status.label)}</span>
+        <button type="button" id="hubUpdateCheckBtn" class="soft-btn hub-update-check-btn${loading ? ' is-loading' : ''}" data-hub-update-action="check"${loading ? ' disabled aria-busy="true"' : ''}><span data-hub-update-check-label>${loading ? '检查中…' : '立即检查'}</span></button>
+      </div>
+    </div>
+    <div class="hub-update-meta" id="hubUpdateMeta">
+      <span class="hub-update-meta-item"><small>当前版本</small><strong class="mono">${escapeHtml(current)}</strong></span>
+      <span class="hub-update-meta-item"><small>最新版本</small><strong class="mono">${escapeHtml(latest)}</strong></span>
+      <span class="hub-update-meta-item"><small>上次检查</small><strong>${escapeHtml(checkedText)}</strong></span>
+      <span class="hub-update-meta-item"><small>部署方式</small><strong>${escapeHtml(deployLabel)}</strong></span>
+    </div>
+    ${ignoredHtml}
+    <form class="hub-update-config" data-hub-update-form novalidate>
+      <label class="hub-update-check"><input type="checkbox" id="hubUpdateEnabledInput" name="enabled"${enabled ? ' checked' : ''} /><span>自动检查新版本（登录后延迟 4 秒静默检查，之后每 6 小时复检）</span></label>
+      <label class="hub-update-field"><span>GitHub 仓库</span><input class="soft-input mono" id="hubUpdateRepoInput" name="github_repo" type="text" value="${escapeHtml(repo)}" placeholder="2094163043/CrewDeck" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" autocomplete="off" spellcheck="false" /></label>
+      <button type="submit" id="hubUpdateSaveBtn" class="soft-btn is-accent hub-update-save-btn" data-hub-update-action="save">保存</button>
+    </form>
+    <details class="hub-update-guide" id="hubUpdateGuideFold"${guideOpen}>
+      <summary>更新内容与升级指引</summary>
+      <div class="hub-update-guide-body">
+        <div class="hub-update-release-row">
+          <strong>${escapeHtml(releaseName)}</strong>
+          <a class="soft-btn is-sm hub-update-release-link" id="hubUpdateReleaseLinkCard" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">在新标签页查看 GitHub Release</a>
+        </div>
+        ${notesHtml}${moreNotes}
+        <div class="hub-update-commands">${commandItems}</div>
+      </div>
+    </details>`;
+  }
+  function renderHubUpdateCardHtml() {
+    return `<section id="hubUpdateCard" class="setting-card hub-update-card" data-v2-anchor="hub_update" tabindex="-1"><div id="hubUpdateCardBody">${renderHubUpdateCardBodyHtml()}</div></section>`;
+  }
+  function refreshHubUpdateCard() {
+    const card = $('hubUpdateCard');
+    if (!card) return;
+    const body = card.querySelector('#hubUpdateCardBody');
+    if (!body) return;
+    const fold = card.querySelector('#hubUpdateGuideFold');
+    const wasOpen = fold ? Boolean(fold.open) : null;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const activeId = active && card.contains && card.contains(active) ? active.id : '';
+    body.innerHTML = renderHubUpdateCardBodyHtml();
+    const nextFold = card.querySelector('#hubUpdateGuideFold');
+    if (nextFold && wasOpen !== null) nextFold.open = wasOpen;
+    if (typeof ensureV2ExternalLinks === 'function') ensureV2ExternalLinks(card);
+    if (activeId) {
+      const next = card.querySelector('#' + String(activeId).replace(/([^\w-])/g, '\\$1'));
+      if (next && typeof next.focus === 'function') {
+        try { next.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
+  }
+  async function hubUpdateSubmitForm(form) {
+    if (!form) return;
+    const button = form.querySelector('#hubUpdateSaveBtn');
+    const enabledInput = form.querySelector('#hubUpdateEnabledInput');
+    const repoInput = form.querySelector('#hubUpdateRepoInput');
+    const enabled = enabledInput ? enabledInput.checked !== false : true;
+    const repo = String(repoInput ? repoInput.value : '').trim();
+    if (repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      if (typeof showToast === 'function') showToast('GitHub 仓库格式应为 owner/repo');
+      try { if (repoInput && typeof repoInput.focus === 'function') repoInput.focus(); } catch (_) {}
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+      button.dataset.hubUpdateOriginalLabel = button.textContent;
+      button.textContent = '保存中…';
+    }
+    try {
+      if (typeof saveHubUpdateConfig === 'function') await saveHubUpdateConfig({ enabled, github_repo: repo });
+      else if (typeof showToast === 'function') showToast('当前环境暂不支持保存 Hub 更新设置');
+    } finally {
+      if (button && button.isConnected !== false) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+        button.textContent = button.dataset.hubUpdateOriginalLabel || '保存';
+      }
+    }
+  }
   function renderV2SecurityContent() {
     const adminPanelUrl = String(state.adminPanelUrl || '').trim();
     const showAdminCard = (typeof serverSettingsVisible === 'function' ? serverSettingsVisible('show_admin_panel') : true) && /^https?:\/\//i.test(adminPanelUrl);
@@ -35028,9 +35672,11 @@ function thinkingFoldIsFollowing(isFollowing) {
       ? `<section class="setting-card setting-link-card" data-v2-anchor="admin_panel"><div class="setting-copy"><h4>管理工作台</h4><p>在独立页面管理账号、节点订阅与服务状态。</p></div><a class="soft-btn is-accent" href="${escapeHtml(adminPanelUrl)}" target="_blank" rel="noopener">打开管理工作台</a></section>`
       : '';
     const clientPanel = typeof renderClientAppsPanel === 'function' ? renderClientAppsPanel() : '';
+    const hubUpdateCard = typeof renderHubUpdateCardHtml === 'function' ? renderHubUpdateCardHtml() : '';
     return `${adminCard}
       <section class="setting-card" data-v2-anchor="security_access"><div class="setting-card-head"><h4>登录与访问控制</h4></div><div id="securityPaneBody">${securityContent()}</div></section>
-      <div data-v2-anchor="client_apps">${clientPanel}</div>`;
+      <div data-v2-anchor="client_apps">${clientPanel}</div>
+      ${hubUpdateCard}`;
   }
   function renderV2EngineCardsHtml() {
     const nativeServices = typeof nativeCliEngines === 'function'
@@ -35288,7 +35934,7 @@ function thinkingFoldIsFollowing(isFollowing) {
         ${renderV2GroupHead('自定义 API 渠道', String(providers.length), '')}
         ${providerCards || renderV2Empty('尚未添加渠道。点击右上角「+ 新增 API 渠道」创建。')}
       </section>
-      ${showGateways ? `<section id="gatewayDiscoverCard" class="quota-card gw-card" data-v2-anchor="gateway_discover">${typeof renderGatewayDiscover === 'function' ? renderGatewayDiscover() : ''}</section>` : ''}
+      ${showGateways ? `<section id="gatewayDiscoverCard" class="v2-group gw-card gw-v2-section" data-v2-anchor="gateway_discover">${typeof renderGatewayDiscover === 'function' ? renderGatewayDiscover() : ''}</section>` : ''}
       <section class="v2-group" data-v2-anchor="model_meta">
         ${renderV2GroupHead('模型能力与单价覆盖', String(metaEntries.length), '<button type="button" class="soft-btn is-sm" data-v2-open-sub="model-meta">+ 新增覆盖</button>')}
         ${metaCards || renderV2Empty('尚未覆盖模型能力或单价，计费与上下文窗口沿用内置目录。')}
@@ -36338,8 +36984,15 @@ function thinkingFoldIsFollowing(isFollowing) {
       if (typeof stopImStatusPolling === 'function') stopImStatusPolling();
       if (typeof stopImQrPolling === 'function') stopImQrPolling();
     }
-    if (tab === 'security' && typeof loadClientAppsData === 'function') {
-      void loadClientAppsData(false).then(() => ensureV2ExternalLinks($('clientAppsSection'))).catch(() => {});
+    if (tab === 'security') {
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      if (typeof checkHubUpdate === 'function' && typeof getHubUpdateState === 'function') {
+        const hubState = getHubUpdateState() || {};
+        if (!hubState.data && !hubState.loading) void checkHubUpdate(false, { manual: false });
+      }
+      if (typeof loadClientAppsData === 'function') {
+        void loadClientAppsData(false).then(() => ensureV2ExternalLinks($('clientAppsSection'))).catch(() => {});
+      }
     }
     ensureV2ExternalLinks($('sheetPanel'));
   }
@@ -36587,6 +37240,66 @@ function thinkingFoldIsFollowing(isFollowing) {
         else if (action === 'disable') setSettingsV2LabEnabled(false, { persistRemote: false, reopen: true });
         else if (action === 'global-on') setSettingsV2LabEnabled(true, { persistRemote: true, reopen: true });
         else if (action === 'global-off') setSettingsV2LabEnabled(false, { persistRemote: true, reopen: true, clearLocal: true });
+        return;
+      }
+      const hubUpdateAction = target.closest('[data-hub-update-action]');
+      if (hubUpdateAction) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        const action = String(hubUpdateAction.dataset.hubUpdateAction || '');
+        if (action === 'check') {
+          if (hubUpdateAction.disabled) return;
+          const label = hubUpdateAction.querySelector('[data-hub-update-check-label]');
+          hubUpdateAction.disabled = true;
+          hubUpdateAction.setAttribute('aria-busy', 'true');
+          hubUpdateAction.classList.add('is-loading');
+          if (label) label.textContent = '检查中…';
+          void (async () => {
+            try {
+              if (typeof checkHubUpdate === 'function') await checkHubUpdate(true, { manual: true });
+              else if (typeof showToast === 'function') showToast('当前环境暂不支持检查 Hub 更新');
+            } finally {
+              if (hubUpdateAction.isConnected !== false) {
+                hubUpdateAction.disabled = false;
+                hubUpdateAction.removeAttribute('aria-busy');
+                hubUpdateAction.classList.remove('is-loading');
+                if (label) label.textContent = '立即检查';
+              }
+            }
+          })();
+        } else if (action === 'restore-ignored') {
+          if (typeof clearIgnoredHubVersion === 'function') clearIgnoredHubVersion();
+          if (typeof showToast === 'function') showToast('已恢复该版本提醒');
+        } else if (action === 'save') {
+          void hubUpdateSubmitForm(hubUpdateAction.closest('form'));
+        }
+        return;
+      }
+      const hubUpdateCopy = target.closest('[data-hub-update-copy]');
+      if (hubUpdateCopy) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        const item = hubUpdateCopy.closest('[data-hub-update-item]');
+        const code = item ? item.querySelector('code') : null;
+        const text = code ? String(code.textContent || '') : '';
+        if (!text) return;
+        const original = hubUpdateCopy.dataset.hubUpdateCopyLabel || hubUpdateCopy.textContent;
+        hubUpdateCopy.dataset.hubUpdateCopyLabel = original;
+        const copiedTask = typeof copyV2Text === 'function' ? copyV2Text(text) : Promise.resolve(false);
+        void Promise.resolve(copiedTask).then(copied => {
+          hubUpdateCopy.textContent = copied ? '已复制 ✓' : '复制失败';
+          hubUpdateCopy.classList.toggle('is-copied', Boolean(copied));
+          if (typeof showToast === 'function') showToast(copied ? '已复制升级命令' : '复制失败，请手动选择命令文本');
+          if (typeof setTimeout === 'function') {
+            setTimeout(() => {
+              if (hubUpdateCopy.isConnected === false) return;
+              hubUpdateCopy.textContent = original;
+              hubUpdateCopy.classList.remove('is-copied');
+            }, 1800);
+          }
+        }).catch(() => {});
         return;
       }
       const v2Active = isSettingsV2Enabled() && typeof isSettingsSheetOpen === 'function' && isSettingsSheetOpen();
@@ -37047,6 +37760,13 @@ function thinkingFoldIsFollowing(isFollowing) {
     document.addEventListener('submit', event => {
       const form = event.target;
       if (!form || form.tagName !== 'FORM') return;
+      if (form.matches('[data-hub-update-form]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        void hubUpdateSubmitForm(form);
+        return;
+      }
       if (!isSettingsV2Enabled() || typeof isSettingsSheetOpen !== 'function' || !isSettingsSheetOpen()) return;
       if (form.dataset.v2EntityForm) {
         event.preventDefault();
@@ -38220,9 +38940,10 @@ function thinkingFoldIsFollowing(isFollowing) {
         if(finished && typeof msg.content === "string") finished.content = msg.content;
         const next=state.activeThread && threadAfterTurnEvent(state.activeThread,msg);
         const row={...state.threads.find(item=>item.id===tid),...state.activeThread,...msg.thread};
-        notifyInbox({...row,id:tid,running:msg.thread?.running??false,last_status:msg.status,last_msg_id:msg.message_id??row.last_msg_id,
-          last_preview:finished?.content||row.last_preview,error_text:msg.error_text||finished?.error_text},msg.status);
-        if (typeof window !== 'undefined' && msg.status !== 'cancelled') {
+        const stableLastMsgId=msg.thread?.last_msg_id??msg.message_id??row.last_msg_id;
+        const nativeNotified=notifyInbox({...row,id:tid,running:msg.thread?.running??false,last_status:msg.status,last_msg_id:stableLastMsgId,
+          last_preview:finished?.content||row.last_preview,error_text:msg.error_text||finished?.error_text},msg.status)===true;
+        if (typeof window !== 'undefined' && msg.status !== 'cancelled' && !nativeNotified) {
           try {
             const nativeTitle = String(msg.thread?.title || state.activeThread?.title || row.title || '会话');
             const nativeBody = String(msg.error_text || finished?.content || row.last_preview || '').trim().slice(0, 160);
@@ -38349,9 +39070,14 @@ function thinkingFoldIsFollowing(isFollowing) {
         const row=listRow||state.activePcSession;
         const status=msg.status || (msg.ok===false?'error':'done');
         const ended={...pcCompletionTiming(row),running:false,last_status:status};
-        if(status!=='cancelled' && (row?.last_status!=='cancelled'||row.running))notifyInbox({...state.activePcSession,...row,id:sid,running:false,last_status:status,
-          taskRun:row?.taskRun??row?.last_started_at??row?.source_updated_at,last_preview:finished?.content||row?.last_preview,error_text:msg.error_text},status,'pc');
-        if (typeof window !== 'undefined' && status !== 'cancelled') {
+        const completionToken=pcCompletionToken(row)||pcCompletionToken(state.activePcSession);
+        let nativeNotified=false;
+        if(status!=='cancelled' && (row?.last_status!=='cancelled'||row.running)){
+          nativeNotified=notifyInbox({...state.activePcSession,...row,id:sid,running:false,last_status:status,
+            taskRun:row?.taskRun??row?.last_started_at??row?.source_updated_at??state.activePcSession?.taskRun??state.activePcSession?.last_started_at??state.activePcSession?.source_updated_at,
+            last_preview:finished?.content||row?.last_preview,error_text:msg.error_text},status,'pc')===true;
+        }
+        if (typeof window !== 'undefined' && status !== 'cancelled' && !nativeNotified) {
           try {
             const nativeTitle = String(state.activePcSession?.title || row?.title || listRow?.title || '本机会话');
             const nativeBody = String(msg.error_text || finished?.content || row?.last_preview || '').trim().slice(0, 160);
@@ -38360,7 +39086,7 @@ function thinkingFoldIsFollowing(isFollowing) {
               threadId: sid,
               title: `${nativeTitle} · 已完成`,
               body: nativeBody || '本轮任务已完成',
-              id: `turn-done:pc:${sid}:${msg.message_id ?? ''}`
+              id: `turn-done:pc:${sid}:${completionToken}`
             });
           } catch (_) {}
         }
@@ -38409,6 +39135,10 @@ function thinkingFoldIsFollowing(isFollowing) {
     const startedAt = positive(row?.last_started_at);
     return {last_done_at: endedAt, last_duration_ms: startedAt ? Math.max(0, Math.round((endedAt-startedAt)*1000)) : 0};
   }
+  function pcCompletionToken(row) {
+    const token = row?.taskRun ?? row?.last_started_at ?? row?.source_updated_at;
+    return token == null ? '' : String(token);
+  }
   function retainFinishedPcRow(session) {
     if (!runningOnly || quickFilterScope !== 'pc') return;
     const key = quickFilterKey(session, true);
@@ -38431,8 +39161,9 @@ function thinkingFoldIsFollowing(isFollowing) {
         const timing = pcCompletionTiming(prev, updatedAt > positive(prev.last_started_at) ? updatedAt : undefined);
         if (!(state.activePcSessionId === session.id && visiblePage())) state.pcUnreadDone.set(session.id, isUnsuccessful(session) ? 2 : 1);
         if (session.last_status !== 'cancelled') {
-          notifyInbox(session, isUnsuccessful(session) ? session.last_status : 'done', 'pc');
-          if (typeof window !== 'undefined') {
+          const completionToken=pcCompletionToken(session);
+          const nativeNotified=notifyInbox(session, isUnsuccessful(session) ? session.last_status : 'done', 'pc')===true;
+          if (typeof window !== 'undefined' && !nativeNotified) {
             try {
               const nativeTitle = String(session.title || '本机会话');
               const nativeBody = String(session.last_preview || session.last_summary || '').trim().slice(0, 160);
@@ -38441,7 +39172,7 @@ function thinkingFoldIsFollowing(isFollowing) {
                 threadId: session.id,
                 title: `${nativeTitle} · 已完成`,
                 body: nativeBody || '本轮任务已完成',
-                id: `turn-done:pc:${session.id}:${session.last_done_at ?? timing.last_done_at ?? ''}`
+                id: `turn-done:pc:${session.id}:${completionToken}`
               });
             } catch (_) {}
           }
@@ -47033,6 +47764,9 @@ function thinkingFoldIsFollowing(isFollowing) {
       return false;
     }
   }
+  const NATIVE_SHELL_NOTIFY_DEDUPE_MS = 5000;
+  const nativeShellNotifySeen = new Map();
+  const nativeShellNotifyKey = (scope, id) => `${String(scope || 'default').slice(0, 120)}:${String(id || '').slice(0, 160)}`;
   function sendNativeShellNotify(message) {
     const item = message && typeof message === 'object' ? message : {};
     const shell = getNativeShell();
@@ -47055,10 +47789,94 @@ function thinkingFoldIsFollowing(isFollowing) {
       if (threadId) payload.threadId = threadId.slice(0, 160);
       const result = window.TailAINative.notify(payload);
       if (result && typeof result.catch === 'function') result.catch(() => {});
+      const now = Date.now();
+      nativeShellNotifySeen.set(nativeShellNotifyKey(payload.scope, payload.id), now);
+      if (nativeShellNotifySeen.size > 128) {
+        for (const [key, at] of nativeShellNotifySeen) {
+          if (now - at >= NATIVE_SHELL_NOTIFY_DEDUPE_MS) nativeShellNotifySeen.delete(key);
+        }
+      }
       return true;
     } catch (_) {
       return false;
     }
+  }
+  function hasRecentNativeShellNotify(scope, id) {
+    if (!id) return false;
+    const lastAt = nativeShellNotifySeen.get(nativeShellNotifyKey(scope, id)) || 0;
+    return Boolean(lastAt && Date.now() - lastAt < NATIVE_SHELL_NOTIFY_DEDUPE_MS);
+  }
+  function parseClientVersion(value) {
+    let raw = String(value == null ? '' : value).trim();
+    if (!raw) return null;
+    raw = raw.replace(/^v/i, '').replace(/\+.*$/, '');
+    const dash = raw.indexOf('-');
+    const core = dash >= 0 ? raw.slice(0, dash) : raw;
+    const pre = dash >= 0 ? raw.slice(dash + 1) : '';
+    const main = core.split('.').map(part => {
+      const num = parseInt(part, 10);
+      return Number.isFinite(num) ? num : 0;
+    });
+    return { main, pre };
+  }
+  function compareClientVersions(vA, vB) {
+    const a = parseClientVersion(vA);
+    const b = parseClientVersion(vB);
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    const len = Math.max(a.main.length, b.main.length);
+    for (let i = 0; i < len; i++) {
+      const x = a.main[i] || 0;
+      const y = b.main[i] || 0;
+      if (x !== y) return x > y ? 1 : -1;
+    }
+    if (!a.pre && !b.pre) return 0;
+    if (!a.pre) return 1;
+    if (!b.pre) return -1;
+    const pa = a.pre.split('.');
+    const pb = b.pre.split('.');
+    const plen = Math.max(pa.length, pb.length);
+    for (let i = 0; i < plen; i++) {
+      const x = pa[i] || '';
+      const y = pb[i] || '';
+      if (x === y) continue;
+      const xn = /^\d+$/.test(x) ? Number(x) : NaN;
+      const yn = /^\d+$/.test(y) ? Number(y) : NaN;
+      if (Number.isFinite(xn) && Number.isFinite(yn)) return xn > yn ? 1 : -1;
+      return x > y ? 1 : -1;
+    }
+    return 0;
+  }
+  function isTargetVersionNewer(shell, targetVersion) {
+    const current = String(shell && shell.version || '').trim();
+    const target = String(targetVersion == null ? '' : targetVersion).trim();
+    if (!current || !target) return true;
+    return compareClientVersions(target, current) > 0;
+  }
+  function isClientUpdateTargetStale(shell, targetVersion) {
+    const target = String(targetVersion == null ? '' : targetVersion).trim();
+    if (!target) return false;
+    return !isTargetVersionNewer(shell, target);
+  }
+  const clientUpdateToastSeen = new Set();
+  const CLIENT_UPDATE_TOAST_SEEN_KEY = 'tailai_client_update_toast_seen_v1';
+  function claimAutoClientUpdateToast(update) {
+    const version = String(update && update.version || '').trim().replace(/^v/i, '');
+    if (!version) return true;
+    const key = `${currentServerOrigin()}:${version}`;
+    if (clientUpdateToastSeen.has(key)) return false;
+    clientUpdateToastSeen.add(key);
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const raw = sessionStorage.getItem(CLIENT_UPDATE_TOAST_SEEN_KEY);
+        const list = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(list) && list.includes(key)) return false;
+        const next = Array.isArray(list) ? list.concat(key).slice(-50) : [key];
+        sessionStorage.setItem(CLIENT_UPDATE_TOAST_SEEN_KEY, JSON.stringify(next));
+      }
+    } catch (_) {}
+    return true;
   }
   const NATIVE_WORK_NOTIFY_DEBOUNCE_MS = 3000;
   const nativeWorkNotifySeen = new Map();
@@ -47211,6 +48029,8 @@ function thinkingFoldIsFollowing(isFollowing) {
     const title = String(item.title || preset.title).trim().slice(0, 120) || preset.title;
     const body = String(item.body || preset.body).trim().slice(0, 1000) || preset.body;
     const dedupeKey = [kind, threadId, eventId || title].join(':');
+    const scope = String(item.scope || '').trim() === 'pc' || /^turn-done:pc:/i.test(eventId) ? 'pc' : 'cloud';
+    if (hasRecentNativeShellNotify(scope, threadId) || hasRecentNativeShellNotify(scope, eventId)) return false;
     const now = Date.now();
     const lastAt = nativeWorkNotifySeen.get(dedupeKey) || 0;
     if (lastAt && now - lastAt < NATIVE_WORK_NOTIFY_DEBOUNCE_MS) return false;
@@ -47220,7 +48040,6 @@ function thinkingFoldIsFollowing(isFollowing) {
         if (now - at >= NATIVE_WORK_NOTIFY_DEBOUNCE_MS) nativeWorkNotifySeen.delete(key);
       }
     }
-    const scope = String(item.scope || 'cloud').trim() === 'pc' ? 'pc' : 'cloud';
     const notified = sendNativeShellNotify({
       kind: preset.shellKind,
       title,
@@ -47555,8 +48374,23 @@ function thinkingFoldIsFollowing(isFollowing) {
     };
   }
   function currentClientUpdate() {
-    const update = clientStore().clientShellUpdate;
-    return update && update.has_update === true ? update : null;
+    const store = clientStore();
+    const update = store.clientShellUpdate;
+    if (!update || update.has_update !== true) return null;
+    if (isClientUpdateTargetStale(getNativeShell(), update.version)) {
+      update.has_update = false;
+      delete store.clientShellUpdatePhase;
+      const banner = clientQuery('#clientUpdateBanner');
+      if (banner) banner.hidden = true;
+      const button = clientQuery('#sideSettingsBtn');
+      if (button) {
+        button.classList.remove('is-update-available');
+        button.dataset.updateVersion = '';
+        button.removeAttribute('data-update-version');
+      }
+      return null;
+    }
+    return update;
   }
   function clientUpdatePhase() {
     const phase = clientStore().clientShellUpdatePhase;
@@ -47706,10 +48540,15 @@ function thinkingFoldIsFollowing(isFollowing) {
     const shell = getNativeShell();
     if (!shell.active || !update || typeof update !== 'object') return;
     const latest = String(update.latest_version || update.version || '');
-    const hasUpdate = update.has_update === true || update.available === true ||
+    let hasUpdate = update.has_update === true || update.available === true ||
       (update.has_update == null && update.available == null && Boolean(latest));
+    if (hasUpdate && isClientUpdateTargetStale(shell, latest)) {
+      hasUpdate = false;
+      delete clientStore().clientShellUpdatePhase;
+    }
     const store = clientStore();
     store.clientShellUpdate = { has_update: hasUpdate, force_update: update.force_update === true, ...updatePayload(shell, update) };
+    if (!hasUpdate) store.clientShellUpdate.has_update = false;
     const nextVersion = String(store.clientShellUpdate.version || '').replace(/^v/i, '');
     if (nextVersion !== String(store.clientShellLegacyVersion || '').replace(/^v/i, '')) {
       store.clientShellLegacyRetried = false;
@@ -47717,7 +48556,7 @@ function thinkingFoldIsFollowing(isFollowing) {
       store.clientShellAwaitingLegacyReady = false;
       store.clientShellLegacyVersion = nextVersion;
     }
-    if (!quiet && hasUpdate) {
+    if (!quiet && hasUpdate && claimAutoClientUpdateToast(store.clientShellUpdate)) {
       clientToast(latest ? `发现客户端新版本 ${latest}，可在设置中更新` : '发现客户端更新，可在设置中查看', 3200);
     }
     refreshClientAppsBody();
@@ -47809,11 +48648,18 @@ function thinkingFoldIsFollowing(isFollowing) {
         applyClientUpdatePhase({ status: 'error', message });
         if (!quietNativeEvents()) clientToast(`检查更新失败：${message}`);
       } else if (result.status === 'ready' || result.available === true || result.has_update === true) {
-        applyNativeUpdate({ ...result, has_update: true }, quietNativeEvents());
-        if (store.clientShellAwaitingLegacyReady) {
-          store.clientShellAwaitingLegacyReady = false;
-          store.clientShellLegacyReady = true;
-          void resumeLegacyInstall();
+        const targetVersion = String(result.latest_version || result.version || '');
+        if (isClientUpdateTargetStale(getNativeShell(), targetVersion)) {
+          store.clientShellUpdate = { has_update: false, version: targetVersion || String(getNativeShell().version || '') };
+          store.clientShellCheckedAt = Date.now();
+          delete store.clientShellUpdatePhase;
+        } else {
+          applyNativeUpdate({ ...result, has_update: true }, quietNativeEvents());
+          if (store.clientShellAwaitingLegacyReady) {
+            store.clientShellAwaitingLegacyReady = false;
+            store.clientShellLegacyReady = true;
+            void resumeLegacyInstall();
+          }
         }
       } else if (result.available === false) {
         store.clientShellUpdate = { has_update: false, version: String(result.version || '') };
@@ -47866,7 +48712,8 @@ function thinkingFoldIsFollowing(isFollowing) {
         store.clientShellCheckedAt = Date.now();
         store.clientShellUpdateError = '';
         if (update) {
-          const hasUpdate = update.has_update === true;
+          const targetVersion = String(update.latest_version || update.version || '');
+          const hasUpdate = update.has_update === true && !isClientUpdateTargetStale(shell, targetVersion);
           store.clientShellUpdate = { has_update: hasUpdate, manual, channel: selectedChannel,
             auto_notify: result.auto_notify !== false, ...updatePayload(shell, update) };
           if (!hasUpdate) {
@@ -47874,13 +48721,19 @@ function thinkingFoldIsFollowing(isFollowing) {
             if (manual) clientToast('当前已是最新客户端版本');
           }
         } else if (result && result.latest_version && result.current_version &&
-          String(result.latest_version).replace(/^v/i, '') !== String(result.current_version).replace(/^v/i, '')) {
+          compareClientVersions(result.latest_version, result.current_version) > 0 &&
+          isTargetVersionNewer(shell, result.latest_version)) {
           store.clientShellUpdate = { has_update: true, manual, channel: selectedChannel, ...updatePayload(shell, result) };
-        } else if (result && (result.has_update === false || result.available === false)) {
+        } else if (result && (result.has_update === false || result.available === false ||
+          (result.latest_version && result.current_version))) {
           store.clientShellUpdate = { has_update: false, version: String(shell.version) };
           clearClientUpdatePhase();
         }
         if (store.clientShellUpdate && store.clientShellUpdate.has_update && manual) {
+          const latest = store.clientShellUpdate.version ? ` ${formatClientVersion(store.clientShellUpdate.version)}` : '';
+          clientToast(`发现客户端新版本${latest}`, 3200);
+        } else if (store.clientShellUpdate && store.clientShellUpdate.has_update && !manual &&
+          canAutoNotifyClientUpdate(store.clientShellUpdate) && claimAutoClientUpdateToast(store.clientShellUpdate)) {
           const latest = store.clientShellUpdate.version ? ` ${formatClientVersion(store.clientShellUpdate.version)}` : '';
           clientToast(`发现客户端新版本${latest}`, 3200);
         }
@@ -47911,6 +48764,16 @@ function thinkingFoldIsFollowing(isFollowing) {
   async function prepareLegacyShellUpdate() {
     const store = clientStore();
     if (store.clientShellLegacyPreparing) return;
+    const pendingTarget = String(store.clientShellUpdate && store.clientShellUpdate.version || '');
+    if (isClientUpdateTargetStale(getNativeShell(), pendingTarget)) {
+      store.clientShellAwaitingLegacyReady = false;
+      store.clientShellLegacyReady = false;
+      store.clientShellUpdate = { has_update: false, version: pendingTarget };
+      delete store.clientShellUpdatePhase;
+      refreshClientAppsBody();
+      refreshClientUpdateIndicators();
+      return;
+    }
     store.clientShellLegacyPreparing = true;
     store.clientShellAwaitingLegacyReady = true;
     setClientUpdatePhase('not-ready', '当前客户端暂不支持直接安装，正在准备更新…', { busy: true });
@@ -47920,6 +48783,16 @@ function thinkingFoldIsFollowing(isFollowing) {
       const item = result && typeof result === 'object' ? result : {};
       if (item.status === 'error' || item.error) throw new Error(item.message || item.error || '准备更新失败');
       if (item.status === 'ready' || item.available === true || item.has_update === true) {
+        const targetVersion = String(item.latest_version || item.version || pendingTarget || '');
+        if (isClientUpdateTargetStale(getNativeShell(), targetVersion)) {
+          store.clientShellAwaitingLegacyReady = false;
+          store.clientShellLegacyReady = false;
+          store.clientShellUpdate = { has_update: false, version: targetVersion || String(getNativeShell().version || '') };
+          delete store.clientShellUpdatePhase;
+          refreshClientAppsBody();
+          refreshClientUpdateIndicators();
+          return;
+        }
         if (item.latest_version || item.version) applyNativeUpdate({ ...item, has_update: true }, true);
         store.clientShellAwaitingLegacyReady = false;
         store.clientShellLegacyReady = true;
@@ -48947,6 +49820,412 @@ function thinkingFoldIsFollowing(isFollowing) {
       }
     });
   }
+  const HUB_UPDATE_PREFS_KEY = 'crewdeck_hub_update_prefs_v1';
+  const HUB_UPDATE_DEFAULT_REPO = '2094163043/CrewDeck';
+  const HUB_UPDATE_START_DELAY = 4000;
+  const HUB_UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+  const HUB_UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000;
+  const HUB_UPDATE_STATUSES = ['update_available', 'up_to_date', 'disabled', 'offline', 'rate_limited', 'not_found', 'error'];
+  const HUB_UPDATE_DEFAULT_COMMANDS = {
+    script: 'bash scripts/upgrade.sh',
+    git: 'git pull --ff-only && .venv/bin/pip install -r requirements.txt',
+    docker: 'docker compose pull && docker compose up -d'
+  };
+  const hubUpdateInternalState = { data: null, loading: false, error: '', lastCheckedAt: 0 };
+  const hubUpdateMonitor = { started: false, startedAt: 0, lastCheckAt: 0, timer: null, interval: null };
+  function hubUpdateFormatVersion(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    return /^v/i.test(raw) ? raw : `v${raw}`;
+  }
+  function hubUpdateSafeReleaseUrl(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw || !/^https:\/\/github\.com\//i.test(raw)) return '';
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') return '';
+      return url.href;
+    } catch (_) {
+      return '';
+    }
+  }
+  function hubUpdateSafeRepo(value) {
+    const raw = String(value == null ? '' : value).trim();
+    return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw) ? raw : '';
+  }
+  function hubUpdateDefaultCommands(source) {
+    const input = source && typeof source === 'object' ? source : {};
+    const result = {};
+    ['script', 'git', 'docker'].forEach(key => {
+      const raw = input[key];
+      const text = typeof raw === 'string' ? raw.trim() : '';
+      result[key] = text || HUB_UPDATE_DEFAULT_COMMANDS[key];
+    });
+    return result;
+  }
+  function hubUpdateNormalize(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const enabled = source.enabled !== false;
+    const latest = String(source.latest_version == null ? '' : source.latest_version).trim();
+    const current = String(source.current_version == null ? '' : source.current_version).trim();
+    const rawStatus = String(source.status == null ? '' : source.status).trim();
+    const hasUpdate = source.has_update === true && Boolean(latest);
+    const status = HUB_UPDATE_STATUSES.includes(rawStatus)
+      ? rawStatus
+      : (hasUpdate ? 'update_available' : (enabled ? 'error' : 'disabled'));
+    const lines = Array.isArray(source.notes_lines)
+      ? source.notes_lines.map(line => String(line == null ? '' : line).trim()).filter(Boolean)
+      : String(source.notes == null ? '' : source.notes).split(/\r?\n/)
+        .map(line => line.replace(/^\s*[-•*]\s*/, '').trim()).filter(Boolean);
+    const notes = String(source.notes == null ? lines.join('\n') : source.notes);
+    const deployMode = ['git', 'docker', 'archive'].includes(String(source.deploy_mode || '').trim())
+      ? String(source.deploy_mode).trim() : 'archive';
+    const checkedAt = Number(source.checked_at);
+    return {
+      ok: source.ok !== false,
+      current_version: current,
+      latest_version: latest,
+      has_update: hasUpdate,
+      status,
+      error: String(source.error == null ? '' : source.error),
+      github_repo: hubUpdateSafeRepo(source.github_repo) || HUB_UPDATE_DEFAULT_REPO,
+      enabled,
+      deploy_mode: deployMode,
+      release_url: hubUpdateSafeReleaseUrl(source.release_url),
+      release_name: String(source.release_name == null ? '' : source.release_name),
+      published_at: String(source.published_at == null ? '' : source.published_at),
+      notes,
+      notes_lines: lines,
+      checked_at: Number.isFinite(checkedAt) && checkedAt > 0 ? checkedAt : 0,
+      cached: source.cached === true,
+      upgrade_commands: hubUpdateDefaultCommands(source.upgrade_commands)
+    };
+  }
+  function readHubUpdatePrefs() {
+    const prefs = { dismissedVersion: '', snoozeUntil: 0 };
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return prefs;
+      const raw = localStorage.getItem(HUB_UPDATE_PREFS_KEY);
+      if (!raw) return prefs;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        prefs.dismissedVersion = String(parsed.dismissedVersion || '').trim();
+        const until = Number(parsed.snoozeUntil);
+        prefs.snoozeUntil = Number.isFinite(until) && until > 0 ? until : 0;
+      }
+    } catch (_) {}
+    return prefs;
+  }
+  function writeHubUpdatePrefs(prefs) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      localStorage.setItem(HUB_UPDATE_PREFS_KEY, JSON.stringify({
+        dismissedVersion: String(prefs && prefs.dismissedVersion || '').trim(),
+        snoozeUntil: Number(prefs && prefs.snoozeUntil) > 0 ? Number(prefs.snoozeUntil) : 0
+      }));
+    } catch (_) {}
+  }
+  function getHubUpdateDismissedVersion() {
+    return readHubUpdatePrefs().dismissedVersion;
+  }
+  function getHubUpdateSnoozeUntil() {
+    return readHubUpdatePrefs().snoozeUntil;
+  }
+  function setHubUpdateDismissedVersion(version) {
+    const prefs = readHubUpdatePrefs();
+    prefs.dismissedVersion = String(version || '').trim();
+    writeHubUpdatePrefs(prefs);
+  }
+  function dismissHubUpdateVersion(version) {
+    const target = String(version || (hubUpdateInternalState.data && hubUpdateInternalState.data.latest_version) || '').trim();
+    if (!target) return;
+    setHubUpdateDismissedVersion(target);
+    renderHubUpdateBanner();
+    if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+  }
+  function snoozeHubUpdate(hours) {
+    const span = Number(hours) > 0 ? Number(hours) * 60 * 60 * 1000 : HUB_UPDATE_SNOOZE_MS;
+    const prefs = readHubUpdatePrefs();
+    prefs.snoozeUntil = Date.now() + span;
+    writeHubUpdatePrefs(prefs);
+    renderHubUpdateBanner();
+    if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+  }
+  function clearIgnoredHubVersion() {
+    const prefs = readHubUpdatePrefs();
+    prefs.dismissedVersion = '';
+    writeHubUpdatePrefs(prefs);
+    renderHubUpdateBanner();
+    if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+  }
+  function getHubUpdateState() {
+    const prefs = readHubUpdatePrefs();
+    return {
+      data: hubUpdateInternalState.data,
+      loading: hubUpdateInternalState.loading,
+      error: hubUpdateInternalState.error,
+      checkedAt: hubUpdateInternalState.lastCheckedAt,
+      dismissedVersion: prefs.dismissedVersion,
+      snoozeUntil: prefs.snoozeUntil
+    };
+  }
+  function hubUpdateShouldShowBanner(data, now) {
+    if (!data || typeof data !== 'object') return false;
+    if (data.status === 'disabled' || data.status === 'offline') return false;
+    if (data.has_update !== true) return false;
+    const latest = String(data.latest_version || '').trim();
+    if (!latest) return false;
+    const prefs = readHubUpdatePrefs();
+    if (prefs.dismissedVersion && prefs.dismissedVersion === latest) return false;
+    const stamp = typeof now === 'number' ? now : Date.now();
+    if (Number(prefs.snoozeUntil) > stamp) return false;
+    const clientBanner = clientQuery('#clientUpdateBanner');
+    if (clientBanner && clientBanner.hidden !== true) return false;
+    return true;
+  }
+  function renderHubUpdateBanner() {
+    const banner = clientQuery('#hubUpdateBanner');
+    if (!banner) return false;
+    const data = hubUpdateInternalState.data;
+    const visible = hubUpdateShouldShowBanner(data);
+    if (!visible) {
+      banner.hidden = true;
+      return false;
+    }
+    const latest = hubUpdateFormatVersion(data.latest_version);
+    const current = hubUpdateFormatVersion(data.current_version) || '未知';
+    const textEl = clientQuery('#hubUpdateText');
+    if (textEl) textEl.textContent = `发现 Hub 新版本 ${latest}（当前 ${current}）`;
+    const notesEl = clientQuery('#hubUpdateNotes');
+    if (notesEl) {
+      const lines = Array.isArray(data.notes_lines) ? data.notes_lines.filter(line => String(line || '').trim()) : [];
+      const firstLine = lines[0] || String(data.notes || '').split(/\r?\n/).find(line => line.trim()) || '';
+      const summary = String(firstLine).replace(/\s+/g, ' ').trim();
+      notesEl.textContent = summary;
+      notesEl.hidden = !summary;
+      if (summary) notesEl.title = lines.length ? lines.join(' · ') : summary;
+      else if (typeof notesEl.removeAttribute === 'function') notesEl.removeAttribute('title');
+    }
+    const link = clientQuery('#hubUpdateReleaseLink');
+    if (link) {
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      const safeUrl = hubUpdateSafeReleaseUrl(data.release_url);
+      if (safeUrl) {
+        link.setAttribute('href', safeUrl);
+        link.hidden = false;
+        if (typeof link.removeAttribute === 'function') link.removeAttribute('aria-disabled');
+      } else {
+        if (typeof link.removeAttribute === 'function') link.removeAttribute('href');
+        link.hidden = true;
+        link.setAttribute('aria-disabled', 'true');
+      }
+    }
+    banner.hidden = false;
+    return true;
+  }
+  function openHubUpdateSettings() {
+    const focusCard = () => {
+      const card = clientQuery('#hubUpdateCard');
+      if (!card) return;
+      try {
+        if (typeof scrollChildIntoContainer === 'function') scrollChildIntoContainer(null, card, { block: 'center' });
+        else if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'center' });
+      } catch (_) {}
+      if (card.classList) {
+        card.classList.add('is-v2-search-highlight');
+        if (typeof setTimeout === 'function') {
+          setTimeout(() => { try { card.classList.remove('is-v2-search-highlight'); } catch (_) {} }, 2600);
+        }
+      }
+      try { if (typeof card.focus === 'function') card.focus({ preventScroll: true }); } catch (_) {}
+    };
+    try {
+      if (typeof openSettingsV2Sheet === 'function') {
+        openSettingsV2Sheet('security', { highlightAnchor: 'hub_update' });
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusCard);
+        else if (typeof setTimeout === 'function') setTimeout(focusCard, 80);
+      } else if (typeof openSettingsSheet === 'function') {
+        openSettingsSheet('security', { highlightAnchor: 'hub_update' });
+        if (typeof setTimeout === 'function') setTimeout(focusCard, 120);
+      }
+    } catch (_) {}
+  }
+  function bindHubUpdateBannerEvents() {
+    const banner = clientQuery('#hubUpdateBanner');
+    if (!banner) return;
+    if (banner.dataset && banner.dataset.hubUpdateBound === 'true') return;
+    if (banner.dataset) banner.dataset.hubUpdateBound = 'true';
+    banner.addEventListener('click', event => {
+      const target = event.target;
+      const link = target && target.closest ? target.closest('#hubUpdateReleaseLink') : null;
+      if (link && banner.contains && banner.contains(link)) {
+        const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';
+        if (!hubUpdateSafeReleaseUrl(href)) {
+          event.preventDefault();
+          return;
+        }
+        if (typeof link.setAttribute === 'function') {
+          link.setAttribute('target', '_blank');
+          link.setAttribute('rel', 'noopener noreferrer');
+        }
+        return;
+      }
+      const button = target && target.closest ? target.closest('button') : null;
+      if (!button || !banner.contains || !banner.contains(button)) return;
+      if (button.id === 'hubUpdateDetailsBtn') {
+        openHubUpdateSettings();
+      } else if (button.id === 'hubUpdateLaterBtn') {
+        snoozeHubUpdate(24);
+      } else if (button.id === 'hubUpdateDismissBtn') {
+        dismissHubUpdateVersion();
+      }
+    });
+    try {
+      if (typeof MutationObserver === 'function' && banner.dataset.hubUpdateClientWatch !== 'true') {
+        const clientBanner = clientQuery('#clientUpdateBanner');
+        if (clientBanner) {
+          banner.dataset.hubUpdateClientWatch = 'true';
+          const observer = new MutationObserver(() => renderHubUpdateBanner());
+          observer.observe(clientBanner, { attributes: true, attributeFilter: ['hidden'] });
+        }
+      }
+    } catch (_) {}
+  }
+  async function checkHubUpdate(force, options = {}) {
+    const manual = options && options.manual === true;
+    const useForce = force === true || manual;
+    const startedAt = Date.now();
+    hubUpdateMonitor.lastCheckAt = startedAt;
+    hubUpdateInternalState.loading = true;
+    try {
+      const raw = await clientFetch(`/api/hub/update${useForce ? '?force=1' : ''}`, { cache: 'no-store' });
+      const data = hubUpdateNormalize(raw && raw.data && typeof raw.data === 'object' ? raw.data : raw);
+      hubUpdateInternalState.data = data;
+      hubUpdateInternalState.error = '';
+      hubUpdateInternalState.loading = false;
+      hubUpdateInternalState.lastCheckedAt = startedAt;
+      if (manual) {
+        if (data.status === 'disabled') clientToast('Hub 服务端更新检查未启用');
+        else if (data.has_update && data.latest_version) clientToast(`发现 Hub 新版本 ${hubUpdateFormatVersion(data.latest_version)}`);
+        else if (data.status === 'up_to_date') clientToast('Hub 服务端已是最新版本');
+        else if (data.status === 'offline') clientToast('暂时无法连接 GitHub，请稍后重试');
+        else if (data.status === 'rate_limited') clientToast('GitHub 请求过于频繁，请稍后重试');
+        else if (data.status === 'not_found') clientToast('未找到对应 GitHub 仓库或 Release');
+        else if (data.error) clientToast(`检查更新失败：${data.error}`);
+        else clientToast('已完成 Hub 服务端版本检查');
+      }
+      renderHubUpdateBanner();
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      return data;
+    } catch (error) {
+      hubUpdateInternalState.loading = false;
+      hubUpdateInternalState.lastCheckedAt = startedAt;
+      hubUpdateInternalState.error = clientErrorMessage(error, '网络错误');
+      if (!hubUpdateInternalState.data) {
+        hubUpdateInternalState.data = hubUpdateNormalize({
+          ok: true, status: 'offline', enabled: true, has_update: false, github_repo: HUB_UPDATE_DEFAULT_REPO
+        });
+      }
+      if (manual) clientToast(`检查 Hub 更新失败：${hubUpdateInternalState.error}`);
+      renderHubUpdateBanner();
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      return hubUpdateInternalState.data;
+    }
+  }
+  async function saveHubUpdateConfig(patch = {}) {
+    const payload = {};
+    if (typeof patch.enabled === 'boolean') payload.enabled = patch.enabled;
+    if (patch.github_repo !== undefined && patch.github_repo !== null) {
+      payload.github_repo = String(patch.github_repo).trim();
+    }
+    try {
+      const result = await clientFetch('/api/hub/update/config', { method: 'PUT', body: JSON.stringify(payload) });
+      const current = hubUpdateInternalState.data || hubUpdateNormalize({});
+      let next = null;
+      if (result && result.config && typeof result.config === 'object') {
+        next = { ...current, ...result.config };
+        if (next.github_repo == null) next.github_repo = payload.github_repo || current.github_repo;
+      } else if (result && typeof result === 'object') {
+        next = { ...current, ...result };
+      } else if (payload.enabled !== undefined || payload.github_repo !== undefined) {
+        next = { ...current, ...payload };
+      }
+      if (next) {
+        if (next.enabled === false) {
+          next.status = 'disabled';
+          next.has_update = false;
+          next.error = '';
+        } else if (next.status === 'disabled') {
+          next.status = next.has_update === true && next.latest_version ? 'update_available' : 'up_to_date';
+        }
+        hubUpdateInternalState.data = hubUpdateNormalize(next);
+      }
+      hubUpdateInternalState.error = '';
+      clientToast('Hub 更新设置已保存');
+      renderHubUpdateBanner();
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      return hubUpdateInternalState.data;
+    } catch (error) {
+      const message = clientErrorMessage(error, '请稍后重试');
+      clientToast(`保存 Hub 更新设置失败：${message}`);
+      return null;
+    }
+  }
+  function startHubUpdateMonitor() {
+    if (hubUpdateMonitor.started) return;
+    hubUpdateMonitor.started = true;
+    hubUpdateMonitor.startedAt = Date.now();
+    bindHubUpdateBannerEvents();
+    try {
+      if (typeof document !== 'undefined' && document && document.documentElement
+        && document.documentElement.dataset && !document.documentElement.dataset.hubUpdateVisibilityBound) {
+        document.documentElement.dataset.hubUpdateVisibilityBound = 'true';
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState !== 'visible') return;
+          const last = hubUpdateMonitor.lastCheckAt || hubUpdateMonitor.startedAt || 0;
+          if (Date.now() - last >= HUB_UPDATE_CHECK_INTERVAL) void checkHubUpdate(false, { manual: false });
+        });
+      }
+    } catch (_) {}
+    if (typeof setTimeout === 'function') {
+      hubUpdateMonitor.timer = setTimeout(() => {
+        hubUpdateMonitor.timer = null;
+        void checkHubUpdate(false, { manual: false });
+      }, HUB_UPDATE_START_DELAY);
+    }
+    if (typeof setInterval === 'function') {
+      hubUpdateMonitor.interval = setInterval(() => {
+        void checkHubUpdate(false, { manual: false });
+      }, HUB_UPDATE_CHECK_INTERVAL);
+    }
+  }
+  function mountHubUpdateExports() {
+    try {
+      if (typeof window === 'undefined' || !window) return;
+      const previous = window.__crewdeckHubUpdate && typeof window.__crewdeckHubUpdate === 'object'
+        ? window.__crewdeckHubUpdate : {};
+      window.__crewdeckHubUpdate = Object.assign(previous, {
+        getHubUpdateState,
+        checkHubUpdate,
+        renderHubUpdateBanner,
+        saveHubUpdateConfig,
+        clearIgnoredHubVersion,
+        dismissHubUpdateVersion,
+        snoozeHubUpdate,
+        hubUpdateShouldShowBanner,
+        hubUpdateSafeReleaseUrl,
+        hubUpdateNormalize,
+        hubUpdateFormatVersion,
+        startHubUpdateMonitor,
+        openHubUpdateSettings,
+        bindHubUpdateBannerEvents,
+        getHubUpdateDismissedVersion,
+        getHubUpdateSnoozeUntil
+      });
+    } catch (_) {}
+  }
+  mountHubUpdateExports();
   function syncNativeDesktopAttrs() {
     try {
       if (typeof document === 'undefined' || !document.documentElement) return;
@@ -60482,6 +61761,107 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       event.preventDefault();navJump(nav.current+(event.key==='ArrowUp'?-1:1));
     });scheduleMsgNav(true);
   }
+  function syncGatewayEndpointPreview(form) {
+    if (!form) return;
+    const bar = form.querySelector?.('[data-gw-endpoint-bar]');
+    if (!bar) return;
+    const modeField = form.elements?.endpoint_mode;
+    const mode = (modeField && modeField.value) || 'local';
+    const url = mode === 'public' ? (bar.dataset.gwPublicUrl || '') : (bar.dataset.gwLocalUrl || '');
+    const urlEl = bar.querySelector?.('.gw-endpoint-url');
+    const copyBtn = bar.querySelector?.('.gw-copy-btn');
+    if (urlEl && urlEl.textContent !== url) {
+      urlEl.textContent = url;
+      urlEl.title = url;
+    }
+    if (copyBtn && copyBtn.dataset.gwCopyUrl !== url) {
+      copyBtn.dataset.gwCopyUrl = url;
+      if (copyBtn._gwCopyTimer) { clearTimeout(copyBtn._gwCopyTimer); copyBtn._gwCopyTimer = 0; }
+      copyBtn.classList.remove('mc-copy-ok');
+      copyBtn.textContent = '复制';
+    }
+  }
+  function resolveGatewayDiscoverTab(card) {
+    const allowed = ['magpie', 'sub2api', 'generic'];
+    let tab = allowed.includes(state.gatewayDiscoverTab) ? state.gatewayDiscoverTab : '';
+    if (card) {
+      const panels = typeof card.querySelectorAll === 'function' ? Array.from(card.querySelectorAll('[data-gw-panel]')) : [];
+      const panelNames = panels.map(panel => panel?.dataset?.gwPanel || panel?.getAttribute?.('data-gw-panel') || '').filter(Boolean);
+      const hasPanel = name => panelNames.length
+        ? panelNames.includes(name)
+        : Boolean(typeof card.querySelector === 'function' && card.querySelector(`[data-gw-panel="${name}"]`));
+      if (!tab || !hasPanel(tab)) {
+        tab = panelNames[0] || '';
+        if (!tab && typeof card.querySelector === 'function') {
+          for (const name of allowed) {
+            if (card.querySelector(`[data-gw-panel="${name}"]`)) { tab = name; break; }
+          }
+        }
+      }
+    }
+    if (state.gatewayDiscoverTab !== tab) state.gatewayDiscoverTab = tab;
+    return tab;
+  }
+  function syncGatewayDiscoverTabs(card) {
+    const root = card || $('gatewayDiscoverCard');
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const tab = resolveGatewayDiscoverTab(root);
+    for (const btn of root.querySelectorAll('[data-gw-tab]')) {
+      const active = btn.dataset.gwTab === tab;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+    }
+    for (const panel of root.querySelectorAll('[data-gw-panel]')) {
+      panel.hidden = panel.dataset.gwPanel !== tab;
+    }
+  }
+  function setGatewayDiscoverTab(tab) {
+    if (!['magpie', 'sub2api', 'generic'].includes(tab)) return;
+    const card = $('gatewayDiscoverCard');
+    state.gatewayDiscoverTab = tab;
+    resolveGatewayDiscoverTab(card);
+    syncGatewayDiscoverTabs(card);
+  }
+  async function copyGatewayEndpoint(button) {
+    const url = button?.dataset?.gwCopyUrl || '';
+    if (!url) return;
+    let ok = false;
+    try {
+      if (typeof copyTextSafe === 'function') ok = await copyTextSafe(url);
+      else if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+        ok = true;
+      }
+    } catch (_) { ok = false; }
+    if (!ok) {
+      showToast('复制失败，请手动复制');
+      return;
+    }
+    const bar = button.closest?.('.gw-endpoint-bar');
+    const urlEl = bar?.querySelector?.('.gw-endpoint-url');
+    button.textContent = '已复制 ✓';
+    button.classList.add('mc-copy-ok');
+    if (urlEl) {
+      urlEl.classList.remove('mc-copy-flash');
+      void urlEl.offsetWidth;
+      urlEl.classList.add('mc-copy-flash');
+    }
+    if (button._gwCopyTimer) clearTimeout(button._gwCopyTimer);
+    if (urlEl && urlEl._gwFlashTimer) clearTimeout(urlEl._gwFlashTimer);
+    button._gwCopyTimer = setTimeout(() => {
+      if (button.isConnected !== false) {
+        button.textContent = '复制';
+        button.classList.remove('mc-copy-ok');
+      }
+    }, 1800);
+    if (urlEl) {
+      urlEl._gwFlashTimer = setTimeout(() => {
+        if (urlEl.isConnected !== false) urlEl.classList.remove('mc-copy-flash');
+      }, 1800);
+    }
+    showToast('已复制地址');
+  }
   function redrawGatewayDiscover(clearKey = false) {
     const card = $('gatewayDiscoverCard');
     if (!card) return;
@@ -60489,6 +61869,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     card.innerHTML = renderGatewayDiscover();
     const input = card.querySelector('[name="api_key"]');
     if (input && secret) input.value = secret;
+    syncGatewayDiscoverTabs(card);
+    const motion = typeof window !== 'undefined' ? window.TailMotion : null;
+    if (motion && typeof motion.syncCustomSelects === 'function') {
+      try { motion.syncCustomSelects(card); } catch (_) {}
+    } else if (typeof scanCustomSelects === 'function') {
+      try { scanCustomSelects(card); } catch (_) {}
+    }
   }
   function redrawGatewaySaved() {
     const list = $('gatewaySavedCards');
@@ -60506,19 +61893,34 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       Object.assign(d, {engine: fields.engine.value, model: fields.model.value,
         name: (fields.namedItem ? fields.namedItem('name')?.value : fields.name?.value) || d.name || '', activate: fields.activate.checked});
     } else if (kind === 'magpie') {
-      Object.assign(state.gatewayMagpieDraft, {key_id: fields.key_id?.value || '', protocol: fields.protocol.value});
+      Object.assign(state.gatewayMagpieDraft, {
+        key_id: fields.key_id?.value || '',
+        protocol: fields.protocol?.value || 'openai',
+        endpoint_mode: fields.endpoint_mode?.value || 'local'
+      });
+      if (field.name === 'endpoint_mode') syncGatewayEndpointPreview(form);
     } else {
       const group_id = fields.group_id?.value || '';
       if (field.name === 'group_id') fields.protocol.value = gatewayDefaultProtocol(state.gatewayDiscover?.sub2api?.groups?.find(g => g.id === group_id));
-      const key_source = fields.key_source.value;
+      const key_source = fields.key_source?.value || 'new';
       if (field.name === 'key_source') {
-        for (const block of form.querySelectorAll('[data-gw-key]')) block.hidden = block.dataset.gwKey !== key_source;
-        fields.api_key.disabled = key_source !== 'new';
-        fields.api_key.required = key_source === 'new';
-        if (fields.api_key.disabled) fields.api_key.value = '';
+        const blocks = form.querySelectorAll ? form.querySelectorAll('[data-gw-key]') : [];
+        for (const block of blocks) block.hidden = block.dataset.gwKey !== key_source;
+        if (fields.api_key) {
+          fields.api_key.disabled = key_source !== 'new';
+          fields.api_key.required = key_source === 'new';
+          if (fields.api_key.disabled) fields.api_key.value = '';
+        }
       }
-      Object.assign(state.gatewaySubDraft, {group_id, protocol: fields.protocol.value, endpoint_mode: fields.endpoint_mode.value,
-        key_source, reuse_provider_id: form.querySelector('[name="reuse_provider_id"]:checked')?.value || ''});
+      const reuseValue = fields.reuse_provider_id?.value || form.querySelector?.('[name="reuse_provider_id"]:checked')?.value || '';
+      Object.assign(state.gatewaySubDraft, {
+        group_id,
+        protocol: fields.protocol?.value || gatewayDefaultProtocol(state.gatewayDiscover?.sub2api?.groups?.find(g => g.id === group_id)),
+        endpoint_mode: fields.endpoint_mode?.value || 'local',
+        key_source,
+        reuse_provider_id: reuseValue
+      });
+      if (field.name === 'endpoint_mode') syncGatewayEndpointPreview(form);
     }
   }
   function applyGatewayResult(res,{resetModel=false,clearUsage=true}={}) {
@@ -60676,11 +62078,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
     } else {
       const body = {source: kind, protocol: fields.protocol.value};
-      if (kind === 'magpie') body.key_id = fields.key_id.value;
-      else {
-        Object.assign(body, {group_id: fields.group_id.value, endpoint_mode: fields.endpoint_mode.value});
+      if (kind === 'magpie') {
+        body.key_id = fields.key_id?.value || '';
+        body.endpoint_mode = fields.endpoint_mode?.value || 'local';
+      } else {
+        Object.assign(body, {group_id: fields.group_id?.value || '', endpoint_mode: fields.endpoint_mode?.value || 'local'});
         if (fields.key_source.value === 'reuse') {
-          body.reuse_provider_id = form.querySelector('[name="reuse_provider_id"]:checked')?.value;
+          body.reuse_provider_id = fields.reuse_provider_id?.value || form.querySelector('[name="reuse_provider_id"]:checked')?.value;
           if (!body.reuse_provider_id) { showToast('请选择要复用的渠道'); return false; }
         } else body.api_key = fields.api_key.value.trim();
       }
@@ -61527,6 +62931,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       try {
         if (typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem('tailai_sw_cooldown_until_v1', String(Date.now() + 600000));
           sessionStorage.setItem('tailai_reload_done_v1', JSON.stringify({ ts: Date.now(), source }));
         }
       } catch (_) {}
@@ -61620,9 +63025,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       const raw = String(document.querySelector(selector)?.getAttribute?.(attr) || '');
       return /[?&]v=([0-9a-f]{8,})/i.exec(raw)?.[1] || '';
     };
+    const readDatasetShellKey = () => {
+      try {
+        return String(document?.documentElement?.dataset?.shellKey || '').trim();
+      } catch (_) {
+        return '';
+      }
+    };
+    const hasSubtleDigest = () => {
+      try {
+        return typeof crypto !== 'undefined' && typeof crypto?.subtle?.digest === 'function' && typeof TextEncoder === 'function';
+      } catch (_) {
+        return false;
+      }
+    };
     const canCompareShell = () => Boolean(
       (typeof window.__tailaiPageShellKey === 'string' && window.__tailaiPageShellKey)
       || readAssetHash('script[src*="/static/app.js?v="]', 'src')
+      || readDatasetShellKey()
     );
     const getPageShellKey = () => {
       if (typeof window.__tailaiPageShellKey === 'string' && window.__tailaiPageShellKey) {
@@ -61630,21 +63050,36 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       const jsHash = readAssetHash('script[src*="/static/app.js?v="]', 'src');
       const cssHash = readAssetHash('link[href*="/static/app.css?v="]', 'href');
-      if (!jsHash || !cssHash || typeof crypto?.subtle?.digest !== 'function' || typeof TextEncoder !== 'function') {
-        return Promise.resolve('');
+      const datasetShell = readDatasetShellKey();
+      if (!jsHash || !cssHash || !hasSubtleDigest()) {
+        return Promise.resolve(datasetShell);
       }
       if (!pageShellPromise) {
         pageShellPromise = crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${jsHash}:${cssHash}`))
           .then(buf => 'tailai-shell-' + Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 10))
-          .catch(() => '');
+          .catch(() => '')
+          .then(key => key || datasetShell);
       }
       return pageShellPromise;
+    };
+    const fetchWorkerShellFromSw = async () => {
+      try {
+        if (typeof fetch !== 'function') return '';
+        const response = await fetch('/sw.js', { cache: 'no-store' });
+        const text = response && typeof response.text === 'function' ? await response.text() : '';
+        const match = /tailai-shell-[0-9a-f]{8,}/.exec(String(text || ''));
+        return match ? match[0] : '';
+      } catch (_) {
+        return '';
+      }
     };
     const getWorkerShellKey = (worker) => {
       if (!worker || typeof worker.postMessage !== 'function') return Promise.resolve('');
       if (typeof worker.shellKey === 'string' && worker.shellKey) return Promise.resolve(worker.shellKey);
       if (workerShellCache.has(worker)) return workerShellCache.get(worker);
-      if (typeof MessageChannel !== 'function') return Promise.resolve('');
+      if (typeof MessageChannel !== 'function') return fetchWorkerShellFromSw();
+      const metaTimeout = Number(window.__tailaiSwMetaTimeoutMs);
+      const timeoutMs = Number.isFinite(metaTimeout) && metaTimeout > 0 ? metaTimeout : 1200;
       const job = new Promise(resolve => {
         let settled = false;
         const channel = new MessageChannel();
@@ -61655,13 +63090,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           try { channel.port1.onmessage = null; channel.port1.close?.(); } catch (_) {}
           resolve(typeof val === 'string' ? val : '');
         };
-        const timer = setTimeout(() => finish(''), 150);
+        const timer = setTimeout(() => finish(''), timeoutMs);
         channel.port1.onmessage = (ev) => finish(ev?.data?.shell || '');
         try {
           worker.postMessage({type: 'GET_SW_META'}, [channel.port2]);
         } catch (_) {
           finish('');
         }
+      }).then(async value => {
+        let shell = value;
+        if (!shell) shell = await fetchWorkerShellFromSw();
+        if (!shell) workerShellCache.delete(worker);
+        return shell;
       });
       workerShellCache.set(worker, job);
       return job;
@@ -61701,6 +63141,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         };
         const target = (registration?.waiting?.state === 'installed' ? registration.waiting : null)
           || (waiting?.state === 'installed' ? waiting : null);
+        try {
+          if (typeof sessionStorage !== 'undefined') {
+            const shellKey = String(target?.shellKey || waiting?.shellKey || '');
+            if (shellKey) sessionStorage.setItem('tailai_sw_auto_reloaded_v1', shellKey);
+            else if (target) void getWorkerShellKey(target).then(key => { if (key) sessionStorage.setItem('tailai_sw_auto_reloaded_v1', key); }).catch(() => {});
+          }
+        } catch (_) {}
         if (!target) { reload(); return; }
         navigator.serviceWorker.addEventListener('controllerchange', reload, {once: true});
         try { target.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
@@ -61747,14 +63194,73 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (disposed || worker.state !== 'installed' || !navigator.serviceWorker.controller || worker === dismissedWorker) return;
         if (pageShell && workerShell && pageShell === workerShell) {
           hideBar();
+          try {
+            if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('tailai_sw_applied_shell_v1', workerShell);
+          } catch (_) {}
           if (!autoActivatedWorkers.has(worker)) {
             autoActivatedWorkers.add(worker);
             try { worker.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
           }
           return;
         }
+        if (pageShell && workerShell && pageShell !== workerShell) {
+          const autoReloadEnabled = window.__tailaiEnableAutoSwReload === true
+            || (!window.__tailaiPageShellKey && window.__tailaiDisableAutoSwReload !== true);
+          if (autoReloadEnabled && isIdleForAutoReload(workerShell)) {
+            try {
+              if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('tailai_sw_auto_reloaded_v1', workerShell);
+            } catch (_) {}
+            flushReloadDraft();
+            setCooldown(reloadCooldownMs());
+            let reloaded = false;
+            const reload = () => {
+              if (reloaded || disposed) return;
+              reloaded = true;
+              try { navigator.serviceWorker.removeEventListener?.('controllerchange', reload); } catch (_) {}
+              if (typeof window.__tailaiAutoReloadHook === 'function') {
+                window.__tailaiAutoReloadHook(workerShell);
+                return;
+              }
+              window.location.reload();
+            };
+            navigator.serviceWorker.addEventListener?.('controllerchange', reload, {once: true});
+            try { worker.postMessage({type: 'SKIP_WAITING'}); } catch (_) {}
+            setTimeout(reload, 1500);
+            return;
+          }
+          presentOrDeferWaiting(worker);
+          return;
+        }
         presentOrDeferWaiting(worker);
       }).catch(() => presentOrDeferWaiting(worker));
+    };
+    const isIdleForAutoReload = (workerShell) => {
+      try {
+        if (busy()) return false;
+        if (typeof hasUnsentAttachments === 'function' && hasUnsentAttachments()) return false;
+        const input = typeof $ === 'function' ? $('promptInput') : null;
+        if (input && String(input.value || '')) return false;
+        if (typeof isConversationRunning === 'function') {
+          if (isConversationRunning()) return false;
+        } else if (typeof state !== 'undefined' && state) {
+          const conversationRunning = Boolean(
+            state.activeThread?.running
+            || state.activeThread?.compacting
+            || (state.activeThreadId && typeof state.compactingThreads?.has === 'function' && state.compactingThreads.has(state.activeThreadId))
+            || state.activePcSession?.running
+            || (typeof state.messages?.some === 'function' && state.messages.some(message => message?.status === 'streaming'))
+          );
+          if (conversationRunning) return false;
+        }
+        const overlay = typeof $ === 'function' ? $('sheetOverlay') : null;
+        const settingsOpen = Boolean(overlay && overlay.hidden === false
+          && typeof document?.querySelector === 'function' && document.querySelector('.sheet-panel.is-settings'));
+        if (settingsOpen) return false;
+        if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('tailai_sw_auto_reloaded_v1') === workerShell) return false;
+        return true;
+      } catch (_) {
+        return false;
+      }
     };
     const watchWorker = (worker) => {
       if (!worker || observedWorkers.has(worker)) return;
@@ -62679,6 +64185,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         refreshOverview();
         return;
       }
+      const gwTab = e.target.closest('[data-gw-tab]');
+      if (gwTab) { setGatewayDiscoverTab(gwTab.dataset.gwTab); return; }
+      const gwCopy = e.target.closest('[data-gw-copy-url]');
+      if (gwCopy) { await copyGatewayEndpoint(gwCopy); return; }
       const gatewayButton = e.target.closest('[data-gw-action]');
       if (gatewayButton) { await gatewayAction(gatewayButton); return; }
       const editCustom = e.target.closest('[data-edit-custom], [data-official-preset]');
@@ -63451,6 +64961,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (typeof handle === 'function') handle(field);
         return;
       }
+      if (field.form?.dataset.gwForm) updateGatewayDraft(field);
       if (field.matches('.budget-amount, .budget-since-input') && field.form) syncBudgetSinceUi(field.form);
       if(field.form?.id==='customProviderForm' && field.name==='total_limit_since_at') state.customDraft.total_limit_since_at=field.value;
       if ((field.id === 'cpRqPresetSel' || field.id === 'cpRqAuthTypeSel') && field.form) {
@@ -65513,12 +67024,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       restoreReloadDraft();
       consumeReloadDoneFeedback();
       if (typeof scheduleUsagePrewarm === 'function') scheduleUsagePrewarm();
+      if (typeof startHubUpdateMonitor === 'function') startHubUpdateMonitor();
     };
     window.addEventListener('hashchange', openThreadHash);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener?.('message',event=>{
         if (document.documentElement.getAttribute('data-auth-locked') === '1') return;
         const msg=event.data;
+        if(msg?.type==='TAILAI_QUERY_VIEWING'){
+          const viewing=typeof isViewingNotificationTarget==='function'?isViewingNotificationTarget(msg.scope,msg.id):false;
+          try{event.ports?.[0]?.postMessage?.({viewing});}catch(_){}
+          return;
+        }
         if(msg?.type==='tailai_open_task'&&['cloud','pc'].includes(msg.scope)&&typeof msg.id==='string'&&msg.id)Promise.resolve(openTaskTarget(msg.scope,msg.id)).finally(() => window.TailMotion?.syncSliders?.(true));
         if(msg?.type==='tailai_system_notified'&&['cloud','pc'].includes(msg.scope)&&typeof msg.id==='string'&&msg.id&&typeof noteSystemNotified==='function')noteSystemNotified(msg.scope,msg.id);
       });
@@ -65659,6 +67176,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
     } catch (_) { /* 转发失败不影响原事件处理 */ }
   };
+  void '20261222-jp-static-cache-bust';
   init();
 function initWaitRelay() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return null;

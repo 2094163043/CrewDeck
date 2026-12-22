@@ -91,7 +91,7 @@ ANSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
 def _strip_workspace_title_prefix(title: str, workspace_dir: str = '') -> str:
-    """剥离首句标题开头与当前工作区同名的冗余前缀（如 example-panel）。"""
+    """剥离首句标题开头与当前工作区同名的冗余前缀（如 demo-panel）。"""
     if not isinstance(title, str) or not title:
         return title
     ws = str(workspace_dir or '').strip().replace('\\', '/').rstrip('/')
@@ -4081,6 +4081,12 @@ class ThreadRunManager:
                         return {'ok': True, 'prewarmed': False, 'reason': 'not_logged_in'}
                     if kimi_auth.get('mode') == 'api_key':
                         _apply_kimi_api_key_env(base_env, kimi_auth, effective_model, effective_effort)
+                if is_workbuddy_engine(engine):
+                    if permission_mode != 'plan':
+                        base_env['CODEBUDDY_IS_SANDBOX'] = '1'
+                    else:
+                        # plan 只读模式不得继承沙箱跳过权限标记。
+                        base_env.pop('CODEBUDDY_IS_SANDBOX', None)
                 effective_exit = gb.effective_exit(self.db, engine, exit_choice,
                     provider=_builtin_agent_provider(self.db) if engine == cd.BUILTIN_AGENT_ID else None)
                 env = gb.direct_env(base_env) if local else self.exit_router.build_cli_env(
@@ -4757,7 +4763,10 @@ class ThreadRunManager:
                     if (event_kind == 'opened' and self.push_hub is not None and not suppress_push
                             and not auto_accepted):
                         try:
-                            self.push_hub.notify_task_event(
+                            # 与提醒引擎保持一致的提问键格式，便于后续巡检识别同一提问。
+                            q_key = str(pending_payload.get('id') or pending_payload.get('question_id')
+                                        or f"{thread_id}:{pending_payload.get('message_id') or ''}")
+                            pushed = self.push_hub.notify_task_event(
                                 event_type='needs_confirm', scope='cloud', target_id=thread_id,
                                 title=str(pending_payload.get('title') or '等待你的回答'),
                                 body=str(pending_payload.get('message') or pending_payload.get('title') or '请回答当前提问'),
@@ -4773,6 +4782,20 @@ class ThreadRunManager:
                                 thread_title=str((self.db.get_thread(thread_id) or {}).get('title') or '云端会话'),
                                 subagent_run_id=str(pending_payload.get('source_run_id') or pending_payload.get('subagent_run_id') or ''),
                                 dedup_token=f"question:{pending_payload['id']}")
+                            # 推送已入队即写入首次已通知水位，避免 4 秒后提醒引擎巡检重复催办同一提问。
+                            if pushed:
+                                try:
+                                    self.db.mark_thread_reminder_notified(
+                                        thread_id,
+                                        question_key=json.dumps({
+                                            'question_id': q_key,
+                                            'count': 1,
+                                            'notified_at': time.time(),
+                                            'viewed': False,
+                                        }, ensure_ascii=False, sort_keys=True))
+                                except Exception:
+                                    # 水位写入失败只记日志，不影响提问主流程。
+                                    logging.exception("记录实时提问通知水位异常 (thread_id=%s)", thread_id)
                         except Exception:
                             # 推送旁路失败只记日志，不得影响提问与主轮次。
                             logging.exception("实时提问推送异常 (thread_id=%s)", thread_id)
@@ -5306,6 +5329,12 @@ class ThreadRunManager:
         if engine in ENGINE_SPECS:
             ea.environment(base_env, engine, _main_account(self.db, engine))
             model = gb.configure_env(self.db, engine, base_env, model)
+        if is_workbuddy_engine(engine):
+            if permission_mode != 'plan':
+                base_env['CODEBUDDY_IS_SANDBOX'] = '1'
+            else:
+                # plan 只读模式不得继承沙箱跳过权限标记。
+                base_env.pop('CODEBUDDY_IS_SANDBOX', None)
         local = gb.local_gateway(self.db, engine)
         main_account = gb.canonical_account(self.db, engine, _main_account(self.db, engine))
         workbuddy_site_name = _workbuddy_account_site(self.db, engine, main_account)
@@ -7123,6 +7152,12 @@ class ThreadRunManager:
                     self.db.save_thread_turn_changed_files(thread_id, changed)
                 except Exception:
                     pass
+            # 推送归并状态：同一轮结束只允许一条推送，由 runner 简版或提醒引擎富摘要二选一。
+            reminder_service = getattr(self, 'reminder_service', None)
+            will_reminder_handle = False
+            runner_push_sent = False
+            im_callback_handled_now = bool(
+                im_direct_callback or (on_turn_finished is not None and suppress_push))
             fresh = self.db.get_thread(thread_id)
             if fresh:
                 self.enrich_thread_state(fresh)
@@ -7156,9 +7191,20 @@ class ThreadRunManager:
                 if any((acc.input_tokens, acc.cached_tokens, acc.output_tokens,
                         acc.reasoning_tokens, acc.cost_usd)) or account_usage_segments:
                     self._broadcast_usage_updated()
+                # 提醒引擎将接管常规完成推送时跳过简版推送，避免同轮双发。
+                if (reminder_service is not None and final_status in ('done', 'error')
+                        and final_outcome['inbox_kind'] != 'needs_confirm'
+                        and not im_callback_handled_now):
+                    will_check = getattr(reminder_service, 'will_handle_turn_finished', None)
+                    if callable(will_check):
+                        try:
+                            will_reminder_handle = bool(will_check(thread_id, duration_ms))
+                        except Exception:
+                            will_reminder_handle = False
                 # 消息与会话状态落库后再发推送，异常不得打断标题生成、回调或队列续跑。
                 if (not suppress_push and self.push_hub is not None
-                        and final_status in ('done', 'error', 'interrupted', 'failed')):
+                        and final_status in ('done', 'error', 'interrupted', 'failed')
+                        and not will_reminder_handle):
                     try:
                         if final_outcome['inbox_kind'] == 'needs_confirm':
                             event_type = 'needs_confirm'
@@ -7168,7 +7214,7 @@ class ThreadRunManager:
                             event_type = 'done'
                         title = str(fresh.get('title') or '云端会话')
                         body = ' '.join(str(final_error or fresh.get('inbox_excerpt') or final_content or '').split())[:160]
-                        self.push_hub.notify_task_event(
+                        runner_push_sent = bool(self.push_hub.notify_task_event(
                             event_type=event_type,
                             scope='cloud',
                             target_id=thread_id,
@@ -7176,8 +7222,9 @@ class ThreadRunManager:
                             body=body,
                             status=final_status,
                             duration_ms=duration_ms,
+                            message_id=assistant_msg_id,
                             dedup_token=f'msg:{assistant_msg_id}:{final_status}',
-                        )
+                        ))
                     except Exception:
                         logging.exception("云端会话推送异常 (thread_id=%s, message_id=%s)", thread_id, assistant_msg_id)
                 if final_status == 'done':
@@ -7207,10 +7254,10 @@ class ThreadRunManager:
                         # 配额预刷只做后台优化，不能打断本轮收尾或队列续跑。
                         pass
             # 长任务提醒引擎终态回调：『跑完推我』与长任务完工摘要走独立 remind: 命名空间。
-            # IM 已直接回传正文时消费提醒标记但不发送第二条完工摘要。
-            im_callback_handled = bool(im_direct_callback or (on_turn_finished is not None and suppress_push))
+            # IM 已直接回传正文或 runner 已发简版推送时消费提醒标记但不发送第二条摘要。
+            im_callback_handled = bool(im_callback_handled_now or runner_push_sent)
             # 任何异常都只记日志，绝不影响结束回调、队列续跑或本轮收尾清理。
-            if self.reminder_service is not None:
+            if reminder_service is not None:
                 try:
                     reminder_payload = {
                         'thread_id': thread_id,
@@ -7221,7 +7268,10 @@ class ThreadRunManager:
                         'error_text': final_error,
                         'changed_files': list(changed_files),
                     }
-                    reminder_fn = self.reminder_service.on_turn_finished
+                    # runner 跳过简版推送时复用同一 msg: 去重令牌，确保全链路只发一条。
+                    if will_reminder_handle and not runner_push_sent:
+                        reminder_payload['unified_dedup_token'] = f'msg:{assistant_msg_id}:{final_status}'
+                    reminder_fn = reminder_service.on_turn_finished
                     reminder_kwargs = {}
                     if im_callback_handled:
                         try:

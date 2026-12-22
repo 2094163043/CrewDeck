@@ -1027,9 +1027,11 @@
         if(finished && typeof msg.content === "string") finished.content = msg.content;
         const next=state.activeThread && threadAfterTurnEvent(state.activeThread,msg);
         const row={...state.threads.find(item=>item.id===tid),...state.activeThread,...msg.thread};
-        notifyInbox({...row,id:tid,running:msg.thread?.running??false,last_status:msg.status,last_msg_id:msg.message_id??row.last_msg_id,
-          last_preview:finished?.content||row.last_preview,error_text:msg.error_text||finished?.error_text},msg.status);
-        if (typeof window !== 'undefined' && msg.status !== 'cancelled') {
+        // 优先沿用线程自身的末条消息编号，确保跨设备通知 tag 与后端 dedup_token 对齐。
+        const stableLastMsgId=msg.thread?.last_msg_id??msg.message_id??row.last_msg_id;
+        const nativeNotified=notifyInbox({...row,id:tid,running:msg.thread?.running??false,last_status:msg.status,last_msg_id:stableLastMsgId,
+          last_preview:finished?.content||row.last_preview,error_text:msg.error_text||finished?.error_text},msg.status)===true;
+        if (typeof window !== 'undefined' && msg.status !== 'cancelled' && !nativeNotified) {
           try {
             const nativeTitle = String(msg.thread?.title || state.activeThread?.title || row.title || '会话');
             const nativeBody = String(msg.error_text || finished?.content || row.last_preview || '').trim().slice(0, 160);
@@ -1161,9 +1163,15 @@
         const row=listRow||state.activePcSession;
         const status=msg.status || (msg.ok===false?'error':'done');
         const ended={...pcCompletionTiming(row),running:false,last_status:status};
-        if(status!=='cancelled' && (row?.last_status!=='cancelled'||row.running))notifyInbox({...state.activePcSession,...row,id:sid,running:false,last_status:status,
-          taskRun:row?.taskRun??row?.last_started_at??row?.source_updated_at,last_preview:finished?.content||row?.last_preview,error_text:msg.error_text},status,'pc');
-        if (typeof window !== 'undefined' && status !== 'cancelled') {
+        // 与列表刷新共用同一完成 token 与原生事件 id，避免时间戳差异导致二次弹窗。
+        const completionToken=pcCompletionToken(row)||pcCompletionToken(state.activePcSession);
+        let nativeNotified=false;
+        if(status!=='cancelled' && (row?.last_status!=='cancelled'||row.running)){
+          nativeNotified=notifyInbox({...state.activePcSession,...row,id:sid,running:false,last_status:status,
+            taskRun:row?.taskRun??row?.last_started_at??row?.source_updated_at??state.activePcSession?.taskRun??state.activePcSession?.last_started_at??state.activePcSession?.source_updated_at,
+            last_preview:finished?.content||row?.last_preview,error_text:msg.error_text},status,'pc')===true;
+        }
+        if (typeof window !== 'undefined' && status !== 'cancelled' && !nativeNotified) {
           try {
             const nativeTitle = String(state.activePcSession?.title || row?.title || listRow?.title || '本机会话');
             const nativeBody = String(msg.error_text || finished?.content || row?.last_preview || '').trim().slice(0, 160);
@@ -1172,7 +1180,7 @@
               threadId: sid,
               title: `${nativeTitle} · 已完成`,
               body: nativeBody || '本轮任务已完成',
-              id: `turn-done:pc:${sid}:${msg.message_id ?? ''}`
+              id: `turn-done:pc:${sid}:${completionToken}`
             });
           } catch (_) {}
         }
@@ -1229,6 +1237,11 @@
     const startedAt = positive(row?.last_started_at);
     return {last_done_at: endedAt, last_duration_ms: startedAt ? Math.max(0, Math.round((endedAt-startedAt)*1000)) : 0};
   }
+  // 统一本机会话一次完成的去重 token，实时结束事件与列表刷新均以此对齐。
+  function pcCompletionToken(row) {
+    const token = row?.taskRun ?? row?.last_started_at ?? row?.source_updated_at;
+    return token == null ? '' : String(token);
+  }
   function retainFinishedPcRow(session) {
     if (!runningOnly || quickFilterScope !== 'pc') return;
     const key = quickFilterKey(session, true);
@@ -1251,8 +1264,9 @@
         const timing = pcCompletionTiming(prev, updatedAt > positive(prev.last_started_at) ? updatedAt : undefined);
         if (!(state.activePcSessionId === session.id && visiblePage())) state.pcUnreadDone.set(session.id, isUnsuccessful(session) ? 2 : 1);
         if (session.last_status !== 'cancelled') {
-          notifyInbox(session, isUnsuccessful(session) ? session.last_status : 'done', 'pc');
-          if (typeof window !== 'undefined') {
+          const completionToken=pcCompletionToken(session);
+          const nativeNotified=notifyInbox(session, isUnsuccessful(session) ? session.last_status : 'done', 'pc')===true;
+          if (typeof window !== 'undefined' && !nativeNotified) {
             try {
               const nativeTitle = String(session.title || '本机会话');
               const nativeBody = String(session.last_preview || session.last_summary || '').trim().slice(0, 160);
@@ -1261,7 +1275,7 @@
                 threadId: session.id,
                 title: `${nativeTitle} · 已完成`,
                 body: nativeBody || '本轮任务已完成',
-                id: `turn-done:pc:${session.id}:${session.last_done_at ?? timing.last_done_at ?? ''}`
+                id: `turn-done:pc:${session.id}:${completionToken}`
               });
             } catch (_) {}
           }

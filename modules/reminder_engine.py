@@ -374,14 +374,146 @@ class LongTaskReminderService:
             return max(0, value['count']), _safe_float(value.get('notified_at'))
         return 0, 0.0
 
+    @staticmethod
+    def _question_viewed(stored: Any, question_key: str) -> bool:
+        """判断当前提问是否已被任意设备查看；JSON 水位中 viewed 为真即视为已查看。"""
+        if not isinstance(stored, str):
+            return False
+        try:
+            value = json.loads(stored)
+        except (TypeError, ValueError):
+            return False
+        return (isinstance(value, dict) and value.get('question_id') == question_key
+                and bool(value.get('viewed')))
+
+    def _pending_question_for_thread(self, thread_id: str) -> dict | None:
+        """读取指定会话当前活跃的待回答提问；兼容统一查询、控制表与注入查询。"""
+        try:
+            for item in self._pending_question_items():
+                if str(item.get('thread_id') or '') == thread_id:
+                    question = item.get('question')
+                    if isinstance(question, dict) and question:
+                        return question
+        except Exception:
+            pass
+        controls = getattr(self.runner, '_controls', None)
+        if isinstance(controls, dict):
+            control = controls.get(thread_id)
+            question = getattr(control, 'pending_question', None)
+            if isinstance(question, dict) and question:
+                return question
+        if callable(self.question_lookup):
+            try:
+                try:
+                    inspect.signature(self.question_lookup).bind()
+                except TypeError:
+                    value = self.question_lookup(thread_id)
+                    if isinstance(value, dict):
+                        question = value.get('question', value)
+                        if isinstance(question, dict) and question:
+                            return question
+                    elif isinstance(value, list):
+                        for entry in value:
+                            if (isinstance(entry, dict)
+                                    and str(entry.get('thread_id') or '') == thread_id
+                                    and isinstance(entry.get('question'), dict)):
+                                return entry['question']
+            except Exception:
+                pass
+        return None
+
+    def mark_question_viewed(self, thread_id: str) -> bool:
+        """标记会话当前提问已被查看，写回 viewed 水位以停止跨设备重复催办。"""
+        tid = str(thread_id or '').strip()
+        if not tid:
+            return False
+        row = self._reminder_row(tid)
+        stored = row.get('last_question_notified_key')
+        question = self._pending_question_for_thread(tid)
+        qid = ''
+        count = 0
+        last_ts = 0.0
+        if isinstance(question, dict) and question:
+            qid = str(question.get('id') or f"{tid}:{question.get('message_id') or ''}")
+            count, last_ts = self._question_repeat_state(stored, qid)
+        if not qid and isinstance(stored, str) and stored:
+            try:
+                parsed = json.loads(stored)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                qid = str(parsed.get('question_id') or '')
+                count = _safe_int(parsed.get('count'))
+                last_ts = _safe_float(parsed.get('notified_at'))
+            else:
+                qid = stored
+                count = 1
+        if not qid:
+            return False
+        state = {
+            'question_id': qid,
+            'count': max(1, count),
+            'notified_at': last_ts or time.time(),
+            'viewed': True,
+        }
+        try:
+            self.db.mark_thread_reminder_notified(
+                tid, question_key=json.dumps(state, ensure_ascii=False, sort_keys=True))
+        except Exception:
+            logging.exception('标记提问已查看失败 (thread_id=%s)', tid)
+            return False
+        return True
+
+    def will_handle_turn_finished(self, thread_id: str, duration_ms: int) -> bool:
+        """判断轮次终态是否将由提醒引擎接管发送（跑完推我或长任务阈值且通道可用）。"""
+        tid = str(thread_id or '').strip()
+        if not tid or self.push_hub is None:
+            return False
+        try:
+            row = self._reminder_row(tid)
+            watched_push = bool(row.get('push_when_done'))
+        except Exception:
+            watched_push = False
+        duration = max(0, _safe_int(duration_ms))
+        threshold_min = self._effective_long_threshold(tid)
+        if not (watched_push or duration >= threshold_min * 60_000):
+            return False
+        config = None
+        config_getter = getattr(self.push_hub, '_config', None)
+        if callable(config_getter):
+            try:
+                config = config_getter()
+            except Exception:
+                return False
+        elif callable(getattr(self.push_hub, 'get_public_config', None)):
+            try:
+                config = self.push_hub.get_public_config()
+            except Exception:
+                return False
+        if not isinstance(config, dict):
+            return False
+        events = config.get('events')
+        if not isinstance(events, dict) or not events.get('remind'):
+            return False
+        has_channel = getattr(self.push_hub, '_has_channel', None)
+        if callable(has_channel):
+            try:
+                return bool(has_channel(config))
+            except Exception:
+                return False
+        return True
+
     def _remind_if_question_pending(self, thread_id: str, question: dict, now: float,
                                     item: dict | None = None) -> int:
         # 待回答提问一旦出现立即催办，不再等待超时阈值。
         question_key = str(question.get('id') or f"{thread_id}:{question.get('message_id') or ''}")
         row = self._reminder_row(thread_id)
+        stored_state = row.get('last_question_notified_key')
+        # 任意设备已读/确认后写入 viewed 水位，同一提问不再跨设备重复催办。
+        if self._question_viewed(stored_state, question_key):
+            return 0
         repeat_min = self._effective_question_repeat_min()
-        count, last_notified_at = self._question_repeat_state(
-            row.get('last_question_notified_key'), question_key)
+        count, last_notified_at = self._question_repeat_state(stored_state, question_key)
         if repeat_min <= 0:
             if count >= 1:
                 return 0  # 默认保持历史单次催办兼容。
@@ -491,12 +623,15 @@ class LongTaskReminderService:
             except Exception:
                 logging.exception('投递成功后消费跑完推送标志失败 (thread_id=%s)', thread_id)
 
+        unified_token = str(payload.get('unified_dedup_token') or '').strip()
+        dedup_token = (unified_token or
+                       f'remind:done:{thread_id}:{message_id}:{status}')
         ok = self.push_hub.notify_task_event(
             event_type='remind', scope='cloud', target_id=thread_id,
             thread_id=thread_id, thread_title=title,
             title=f'{head}：{title}', body='\n'.join(lines), status=status,
-            duration_ms=duration_ms,
-            dedup_token=f'remind:done:{thread_id}:{message_id}:{status}',
+            duration_ms=duration_ms, message_id=message_id,
+            dedup_token=dedup_token,
             _on_delivered=_consume_after_delivery)
         return bool(ok)
 

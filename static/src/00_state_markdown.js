@@ -876,7 +876,8 @@
     gatewayError: '',
     gatewayBindModal: null,
     gatewaySubDraft: {group_id: '', endpoint_mode: 'local', protocol: '', key_source: 'new', reuse_provider_id: ''},
-    gatewayMagpieDraft: {key_id: '', protocol: 'openai'},
+    gatewayMagpieDraft: {key_id: '', protocol: 'openai', endpoint_mode: 'local'},
+    gatewayDiscoverTab: 'magpie',
     glmConfig: { site: 'cn', has_key: false, masked_key: '' },
     kimiConfig: { has_key: false, masked_key: '' },
     exits: [],
@@ -1280,7 +1281,17 @@
     const baseUrl = String(channel?.base_url || '').trim();
     const configuredLocal = (Array.isArray(state.localGateways) ? state.localGateways : [])
       .some(row => row && String(row.url || '').trim() && String(row.url || '').trim() === baseUrl);
-    const trustedLoopback = /^http:\/\/(?:127\.0\.0\.1:(?:3430|8080))(?:[/?#]|$)/i.test(baseUrl);
+    const trimSlash = value => String(value || '').trim().replace(/\/+$/, '');
+    const normalizedBaseUrl = trimSlash(baseUrl);
+    // 后端自动发现的 Magpie 真实本机端口可能动态漂移，同样视为本机网关直连。
+    const discoveredMagpieLocal = [state.gatewayDiscover?.magpie?.local_url,
+      state.gatewayDiscover?.plugin_config?.magpie_url, state.gatewayPluginConfig?.magpie_url]
+      .some(url => {
+        const localUrl = trimSlash(url);
+        return Boolean(localUrl && normalizedBaseUrl && localUrl === normalizedBaseUrl);
+      });
+    const trustedLoopback = /^http:\/\/(?:127\.0\.0\.1:(?:3425|3430|8080))(?:[/?#]|$)/i.test(baseUrl)
+      || discoveredMagpieLocal;
     // a) 命中本机网关：固定走默认直连出口。
     if (channel && (channel.source === 'local_gateway' || configuredLocal || trustedLoopback)) {
       return buildInfo(directId, '本机网关直连', 'local_gateway');

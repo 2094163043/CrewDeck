@@ -140,7 +140,7 @@ PROVIDER_PRESETS = (
 )
 
 # 默认放行的本机网关（Magpie / Sub2API 本地端口），动态登记只允许 127.0.0.1 的普通端口。
-_DEFAULT_LOCAL_GATEWAY_NETLOCS = ("127.0.0.1:3430", "127.0.0.1:8080")
+_DEFAULT_LOCAL_GATEWAY_NETLOCS = ("127.0.0.1:3425", "127.0.0.1:3430", "127.0.0.1:8080")
 # 管理面板、SSH、DNS 等敏感端口严禁作为模型网关目标。
 _SENSITIVE_LOCAL_PORTS = frozenset({22, 53, 18788, 18880, 18881, 18882, 18891, 18892})
 _trusted_local_gateway_netlocs: tuple[str, ...] = ()

@@ -127,7 +127,12 @@ async function scenario(viewport) {
         return Boolean(btn) && !btn.disabled;
       }, '网关发现按钮未就绪');
       click('[data-gw-action="discover"]');
-      await waitFor(() => one('[data-gw-import-local="ollama"]'), '本机网关一键导入按钮未出现');
+      await waitFor(() => one('[data-gw-tab="generic"]'), '通用网关页签未出现');
+      click('[data-gw-tab="generic"]');
+      await waitFor(() => {
+        const btn = one('[data-gw-import-local="ollama"]');
+        return Boolean(btn) && btn.getClientRects().length > 0;
+      }, '通用网关一键导入按钮未显示');
       click('[data-gw-import-local="ollama"]');
       await waitFor(() => {
         const btn = one('[data-gw-import-local="ollama"]');
@@ -256,7 +261,14 @@ async function scenario(viewport) {
 
   click('#sheetCloseBtn');
   await waitFor(() => one('#sheetOverlay').hidden, '设置未关闭');
-  click('#topUsageBtn');
+  // 窄屏顶栏只保留「新建对话」与「更多」，用量入口收进更多菜单。
+  if (width <= 640) {
+    click('#topMoreBtn');
+    await waitFor(() => one('#sheetBody .top-more-item[data-more-proxy="topUsageBtn"]'), '更多菜单用量入口未出现');
+    click('#sheetBody .top-more-item[data-more-proxy="topUsageBtn"]');
+  } else {
+    click('#topUsageBtn');
+  }
   await waitFor(() => one('#sheetTitle')?.textContent === '用量与配额', '用量页未打开');
   await waitFor(() => document.body.innerText.includes('$42.50') && document.body.innerText.includes('alice'), '用量页数据未渲染');
   const text = document.body.innerText;
@@ -272,8 +284,8 @@ async function verify(viewport) {
   const result = Promise.withResolvers();
   const st = structuredClone(bootstrap);
   const bundle = read('app.js');
-  assert.equal(bundle.split('  init();').length, 2, '前端初始化入口应唯一');
-  const script = bundle.replace('  init();', () =>
+  assert.equal((bundle.match(/^  init\(\);$/gm) || []).length, 1, '前端初始化入口应唯一');
+  const script = bundle.replace(/^  init\(\);$/m, () =>
     `  init().then(() => (${scenario.toString()})(${JSON.stringify(viewport)}))` +
     ".then(() => window.generalizationTestReport('通过'), e => window.generalizationTestReport((e.stack || String(e)) + " +
     "(window.__generalizationErrors.length ? '\\n全局错误：' + window.__generalizationErrors.join(' | ') : '')));");
@@ -298,6 +310,7 @@ async function verify(viewport) {
         res.end();
         return body === '通过' ? result.resolve() : result.reject(Error(body));
       }
+      if (pathname === '/api/auth/status') return json({unlocked:true, has_password:false});
       if (pathname === '/api/bootstrap') return json(st);
       if (pathname === '/api/usage/summary') return json(usage);
       if (pathname === '/api/ui-prefs') return json({ui_prefs:{}});

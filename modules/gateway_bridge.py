@@ -29,7 +29,9 @@ from .pi_model_catalog import build_pi_model_entry, pi_model_efforts
 
 PANEL = 'http://127.0.0.1:18788'
 PANEL_HOST = 'panel.example.com'
-MAGPIE = 'http://127.0.0.1:3430/v1'
+MAGPIE = 'http://127.0.0.1:3425/v1'
+# Magpie 公网模型接口地址，供渠道以公网入口接入时使用。
+MAGPIE_PUBLIC = 'https://magpie.example.com/v1'
 SUB2API_ADMIN_USER = "htw"
 SUB_LOCAL = 'http://127.0.0.1:8080/v1'
 SUB_PUBLIC = 'https://api.example.com/v1'
@@ -48,7 +50,8 @@ LOCAL_GATEWAY_DENY_PORTS = frozenset({22, 53, 18788, 18880, 18881, 18882, 18891,
 MAX_LOCAL_GATEWAYS = 20
 LOCAL_GATEWAY_TIMEOUT = 2.0
 _GATEWAY_ENV = {'panel_url': 'HUB_PANEL_URL', 'panel_host': 'HUB_PANEL_HOST',
-                'magpie_url': 'HUB_MAGPIE_URL', 'sub2api_local_url': 'HUB_SUB2API_LOCAL_URL',
+                'magpie_url': 'HUB_MAGPIE_URL', 'magpie_public_url': 'HUB_MAGPIE_PUBLIC_URL',
+                'sub2api_local_url': 'HUB_SUB2API_LOCAL_URL',
                 'sub2api_public_url': 'HUB_SUB2API_PUBLIC_URL',
                 'sub2api_admin_user': 'HUB_SUB2API_ADMIN_USER'}
 _LOCAL_GATEWAY_URL = re.compile(r'^http://127\.0\.0\.1:(\d{1,5})(?:/v1)?/?$')
@@ -57,6 +60,7 @@ _GATEWAY_HOST = re.compile(r'^(?=.{1,253}$)(?!-)[A-Za-z0-9.-]+(?<!-)$')
 
 def _gateway_defaults():
     return dict(panel_url=PANEL, panel_host=PANEL_HOST, magpie_url=MAGPIE,
+                magpie_public_url=MAGPIE_PUBLIC,
                 sub2api_local_url=SUB_LOCAL, sub2api_public_url=SUB_PUBLIC,
                 sub2api_admin_user=SUB2API_ADMIN_USER)
 
@@ -121,7 +125,87 @@ def _plugin_value(field, value):
         return _plugin_host(value)
     if field == 'sub2api_admin_user':
         return _plugin_admin_user(value)
-    return _plugin_url(value, field, field != 'sub2api_public_url')
+    return _plugin_url(value, field, field not in ('sub2api_public_url', 'magpie_public_url'))
+
+
+def _magpie_url_explicit(config=None, db=None):
+    """判断 magpie_url 是否由环境变量 HUB_MAGPIE_URL 或数据库 gateway_config 显式覆盖。"""
+    if db is not None:
+        overrides = db.get_setting(GATEWAY_CONFIG_KEY)
+        if isinstance(overrides, dict) and 'magpie_url' in overrides:
+            try:
+                _plugin_value('magpie_url', overrides['magpie_url'])
+                return True
+            except (ValueError, TypeError):
+                pass
+    raw = os.environ.get('HUB_MAGPIE_URL')
+    if isinstance(raw, str) and raw.strip():
+        try:
+            _plugin_value('magpie_url', raw)
+            return True
+        except ValueError:
+            pass
+    if isinstance(config, dict):
+        configured = config.get('magpie_url')
+        if configured and configured != MAGPIE:
+            return True
+    return False
+
+
+def _magpie_gateway_url(value):
+    """严格校验 Magpie 上报的模型网关地址，仅接受合法回环端口并规范到 /v1。"""
+    try:
+        text = _plugin_url(value, 'gateway', local_only=True)
+    except ValueError:
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme != 'http':
+        return None
+    port = parsed.port
+    if not port or port in LOCAL_GATEWAY_DENY_PORTS:
+        return None
+    path = parsed.path.rstrip('/')
+    if not path.endswith('/v1'):
+        path = path + '/v1' if path else '/v1'
+    return f'http://127.0.0.1:{port}{path}'
+
+
+def _gateway_port(url):
+    """提取网关地址端口，格式非法时返回 None。"""
+    try:
+        return urlsplit(str(url or '')).port
+    except (ValueError, TypeError):
+        return None
+
+
+def _gateway_plugin_explicit_fields(db=None) -> set[str]:
+    """返回经环境变量或数据库 gateway_config 显式配置且校验合法的字段名集合。"""
+    explicit = set()
+    for field, env_key in _GATEWAY_ENV.items():
+        raw = os.environ.get(env_key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            _plugin_value(field, raw)
+        except (ValueError, TypeError):
+            continue
+        explicit.add(field)
+    if db is not None:
+        overrides = db.get_setting(GATEWAY_CONFIG_KEY)
+        if isinstance(overrides, dict):
+            defaults = _gateway_defaults()
+            for field in _GATEWAY_ENV:
+                if field not in overrides:
+                    continue
+                try:
+                    normalized = _plugin_value(field, overrides[field])
+                except (ValueError, TypeError):
+                    continue
+                # 保存配置时会把默认值一并落库，仅与默认值不同的项才算显式覆盖。
+                if normalized == _plugin_value(field, defaults[field]):
+                    continue
+                explicit.add(field)
+    return explicit
 
 
 def get_gateway_plugin_config(db=None) -> dict:
@@ -448,7 +532,7 @@ SELF_HOSTED_EXIT_HOSTS = frozenset({
 
 
 def is_self_hosted_provider_url(base_url: str) -> bool:
-    """判断渠道地址是否指向本机回环或自建内部域名。"""
+    """判断渠道地址是否指向本机回环或自建网关域名。"""
     raw = str(base_url or '').strip()
     if not raw:
         return False
@@ -1181,7 +1265,7 @@ class PanelError(ValueError):
 def _panel_cookie():
     # 会话由面板正常签发，仅接受工作台运行用户持有的私有文件。
     try:
-        fd = os.open(DATA_DIR / 'gateway-panel-session', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        fd = os.open(DATA_DIR / 'gateway-panel-session', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return ''
     with os.fdopen(fd, 'rb') as stream:
@@ -1258,10 +1342,11 @@ def _masked_key(item):
     return (prefix[:4] if len(prefix) > 6 else '') + '••••'
 
 
-async def _magpie(client, config=None):
+async def _magpie(client, config=None, db=None):
+    config = config or get_gateway_plugin_config(db)
     root = '/magpie-panel/api/'
-    keys, models, groups, usage = await asyncio.gather(*(panel(client, root + suffix, config=config) for suffix in
-        ('caller-keys', 'caller-keys/models', 'groups', 'usage?period=today')), return_exceptions=True)
+    keys, models, groups, usage, state = await asyncio.gather(*(panel(client, root + suffix, config=config) for suffix in
+        ('caller-keys', 'caller-keys/models', 'groups', 'usage?period=today', 'state')), return_exceptions=True)
     if isinstance(keys, Exception):
         raise keys
     callers = []
@@ -1282,9 +1367,24 @@ async def _magpie(client, config=None):
     if stats['cache_tokens'] is None and (stats['cache_read'] is not None or stats['cache_write'] is not None):
         stats['cache_tokens'] = (stats['cache_read'] or 0) + (stats['cache_write'] or 0)
     model_list = models.get('models', []) if isinstance(models, dict) else models
+    # /api/state 是可选增强接口：失败或格式异常时静默降级，不影响主数据与 partial 状态。
+    gateway_url, lan, tunnels = None, None, None
+    if isinstance(state, dict):
+        gateway_url = _magpie_gateway_url(state.get('gateway'))
+        settings = state.get('settings')
+        if isinstance(settings, dict):
+            # 只读取共享开关两个布尔字段，绝不接触 lanKey 等密钥配置。
+            lan = settings.get('lan') if isinstance(settings.get('lan'), bool) else None
+            tunnels = settings.get('tunnels') if isinstance(settings.get('tunnels'), bool) else None
+    configured_url = config.get('magpie_url') or MAGPIE
+    if _magpie_url_explicit(config, db):
+        local_url = configured_url
+    else:
+        local_url = gateway_url or configured_url
     return dict(caller_keys=callers, enabled=sum(not k['off'] for k in callers), disabled=sum(k['off'] for k in callers),
                 model_count=len(model_list) if isinstance(model_list, list) else None,
                 group_count=len(_rows(groups, 'groups')) if not isinstance(groups, Exception) else None, today=stats,
+                gateway_url=gateway_url, local_url=local_url, lan=lan, tunnels=tunnels,
                 partial=any(isinstance(x, Exception) for x in (usage, groups, models)))
 
 
@@ -1400,7 +1500,7 @@ async def discover_gateways(db, force=False):
     if force or cached is None or time.monotonic() - cached[0] >= 20:
         async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as client:
             magpie, sub2api = await asyncio.gather(
-                _collect(client, lambda c: _magpie(c, config)),
+                _collect(client, lambda c: _magpie(c, config, db)),
                 _collect(client, lambda c: _sub2api(c, config)))
         generic = await discover_generic_gateways(db)
         db._gateway_discovery = (time.monotonic(), magpie, sub2api, generic)
@@ -1411,9 +1511,20 @@ async def discover_gateways(db, force=False):
         else:
             generic = await discover_generic_gateways(db)
             db._gateway_discovery = (cached[0], magpie, sub2api, generic)
+    local_url = magpie.get('local_url') if isinstance(magpie, dict) else None
+    if isinstance(local_url, str) and _magpie_gateway_url(local_url):
+        # 动态发现的回环端口同步进可信本机网关白名单，避免后续导入/同步被 SSRF 校验拦截。
+        _sync_local_gateway_trust(db, [local_url])
+    # 每次返回时实时计算显式配置状态，确保缓存命中时也能反映最新插件配置。
+    explicit = _gateway_plugin_explicit_fields(db)
+    magpie_configured = bool(explicit & {'panel_url', 'panel_host', 'magpie_url', 'magpie_public_url'})
+    sub2api_configured = bool(explicit & {'panel_url', 'panel_host', 'sub2api_local_url',
+                                          'sub2api_public_url', 'sub2api_admin_user'})
     providers = [row for row in cp.list_custom_providers(db) if row.get('source') in ('magpie', 'sub2api')]
-    return dict(magpie=dict(magpie, imported_count=sum(p['source'] == 'magpie' for p in providers)),
-                sub2api=dict(sub2api, imported_count=sum(p['source'] == 'sub2api' for p in providers)),
+    return dict(magpie=dict(magpie, imported_count=sum(p['source'] == 'magpie' for p in providers),
+                            configured=magpie_configured),
+                sub2api=dict(sub2api, imported_count=sum(p['source'] == 'sub2api' for p in providers),
+                             configured=sub2api_configured),
                 generic=generic, imported=providers, gateway_bindings=bindings(db), gateway_model_efforts=public_model_efforts(db),
                 plugin_config=config)
 
@@ -1528,6 +1639,7 @@ async def import_gateway_provider(db, exit_router, body):
     if source not in ('magpie', 'sub2api', 'local_gateway'):
         raise ValueError('请选择有效网关')
     config = get_gateway_plugin_config(db)
+    allow_local = source == 'local_gateway'
     if source == 'local_gateway':
         gateway_id = str(body.get('gateway_id') or '').strip()
         item = next((row for row in list_local_gateways(db) if row['id'] == gateway_id), None)
@@ -1542,6 +1654,10 @@ async def import_gateway_provider(db, exit_router, body):
     else:
         state = (await discover_gateways(db))[source]
         if source == 'magpie':
+            # 默认保持本机直连，显式指定公网时使用 Magpie 公网接口地址。
+            mode = body.get('endpoint_mode', 'local')
+            if mode not in ('local', 'public'):
+                raise ValueError('未知的 Magpie 接入方式')
             item = _lookup(state.get('caller_keys', ()), body.get('key_id'), state['error'] or '调用 Key 不存在')
             async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as client:
                 result = await panel(client, '/magpie-panel/api/caller-keys/copy-key', {'key': item['id']}, config)
@@ -1549,8 +1665,11 @@ async def import_gateway_provider(db, exit_router, body):
             if isinstance(result, dict):
                 key = next((result[k] for k in ('api_key', 'apiKey', 'value', 'secret', 'plainKey', 'token', 'key')
                             if isinstance(result.get(k), str) and result[k].strip()), '')
-            meta = dict(key_id=item['id'], key_name=item['name'], off=item['off'])
-            base, default_protocol = config['magpie_url'], 'openai'
+            base = (state.get('local_url') or config['magpie_url']) if mode == 'local' else config['magpie_public_url']
+            if mode == 'local':
+                allow_local = True
+            default_protocol = 'openai'
+            meta = dict(key_id=item['id'], key_name=item['name'], off=item['off'], endpoint_mode=mode)
         else:
             item = _lookup(state.get('groups', ()), body.get('group_id'), state['error'] or '分组不存在')
             mode = body.get('endpoint_mode', 'local')
@@ -1582,11 +1701,23 @@ async def import_gateway_provider(db, exit_router, body):
         if source == 'local_gateway':
             models = await _local_gateway_models(base, key)
         else:
-            models = await _models(base, key, exit_router, exit_id)
+            # Magpie 本机动态端口在拉取模型前先登记可信白名单，避免被回环校验拦截。
+            context = _allow_local_gateway_url(db, base) if allow_local else contextlib.nullcontext()
+            with context:
+                models = await _models(base, key, exit_router, exit_id)
     except PanelError as exc:
         if source != 'magpie':
             raise
-        warning = ('调用 Key 已停用。' if meta['off'] else '') + str(exc)
+        hint = ''
+        if 'HTTP 403' in str(exc):
+            if mode == 'public' and (state.get('lan') is False or state.get('tunnels') is False):
+                hint = '请在 Magpie「网络与共享」开启共享与隧道。'
+            elif mode == 'local':
+                target_port = _gateway_port(base)
+                gateway_port = _gateway_port(state.get('gateway_url'))
+                if target_port == 3430 or (gateway_port is not None and target_port != gateway_port):
+                    hint = 'Magpie Web 管理端口未开启共享，建议改用模型网关端口（如 3425）或在 Magpie 开启共享。'
+        warning = ('调用 Key 已停用。' if meta['off'] else '') + str(exc) + ((' ' + hint) if hint else '')
         models = []
 
     def same_source(provider):
@@ -1604,7 +1735,7 @@ async def import_gateway_provider(db, exit_router, body):
     previous = next((p for p in cp.list_custom_providers(db, include_secret=True) if same_source(p)), {})
     models = models or previous.get('models', [])
     default = previous.get('default_model', '')
-    context = _allow_local_gateway_url(db, base) if source == 'local_gateway' else contextlib.nullcontext()
+    context = _allow_local_gateway_url(db, base) if allow_local else contextlib.nullcontext()
     with context:
         saved = cp.upsert_custom_provider(db, name, base, key, protocol, exit_id, models,
                                           default if default in models else '', previous.get('id', ''),
@@ -1618,17 +1749,23 @@ async def sync_gateway_provider(db, exit_router, provider_id):
     if not provider or provider.get('source') not in ('magpie', 'sub2api', 'local_gateway'):
         raise ValueError('找不到已导入的网关渠道')
     local = provider['source'] == 'local_gateway'
+    allow_local = local
+    if not local and provider['source'] == 'magpie' and _magpie_gateway_url(provider['base_url']):
+        # 已导入的 Magpie 本机渠道（含动态漂移端口）在同步时重新登记可信白名单。
+        allow_local = True
     if local:
         # 再次严格校验地址，避免数据库被篡改后把任意地址当成可信本机网关。
         base = normalize_local_gateway_item(dict(url=provider['base_url'], protocol=provider['protocol']))['url']
         models = await _local_gateway_models(base, provider['api_key'])
     else:
         base = provider['base_url']
-        models = await _models(base, provider['api_key'], exit_router, provider['default_exit'])
+        context = _allow_local_gateway_url(db, base) if allow_local else contextlib.nullcontext()
+        with context:
+            models = await _models(base, provider['api_key'], exit_router, provider['default_exit'])
     if cp.get_custom_provider(db, provider_id) != provider:
         raise ValueError('同步期间渠道已变更，请重试')
     default = provider['default_model']
-    context = _allow_local_gateway_url(db, base) if local else contextlib.nullcontext()
+    context = _allow_local_gateway_url(db, base) if allow_local else contextlib.nullcontext()
     with context:
         saved = cp.upsert_custom_provider(db, provider['name'], provider['base_url'], provider['api_key'],
                                           provider['protocol'], provider['default_exit'], models,

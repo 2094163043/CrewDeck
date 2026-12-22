@@ -4,11 +4,11 @@
 
 # CrewDeck
 
-**v1.4.3 · Dual-mode AI crew workbench for local desktop and VPS servers**
+**v1.4.4 · Dual-mode AI crew workbench for local desktop and VPS servers**
 
 [English](README.md) · [简体中文](README_zh_CN.md)
 
-[![Version](https://img.shields.io/badge/version-v1.4.3-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3)
+[![Version](https://img.shields.io/badge/version-v1.4.4-6d5dfc?style=flat-square)](https://github.com/2094163043/CrewDeck/releases/tag/v1.4.4)
 [![Release](https://img.shields.io/github/v/release/2094163043/CrewDeck?style=flat-square&label=release)](https://github.com/2094163043/CrewDeck/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/2094163043/CrewDeck/total?style=flat-square&logo=github)](https://github.com/2094163043/CrewDeck/releases)
 [![License](https://img.shields.io/github/license/2094163043/CrewDeck?style=flat-square)](LICENSE)
@@ -45,7 +45,7 @@ From there, making the exact same codebase run on both a local desktop and a 24/
 **Copy this prompt to any AI coding assistant (Claude Code / Codex / Cursor / Antigravity / Pi, etc.):**
 
 ```text
-Please help me download, install, and get started with CrewDeck v1.4.3 on this computer or cloud server.
+Please help me download, install, and get started with CrewDeck v1.4.4 on this computer or cloud server.
 
 Before starting, read docs/AGENT_START.md and docs/WORKFLOW_INTERVIEW.md in the CrewDeck repository.
 Then inspect my hardware and software environment: operating system, CPU cores, available RAM,
@@ -54,7 +54,7 @@ Tell me in plain language which tier fits this machine and how much CPU / RAM / 
 
 Next, ask how I want to use it and help me choose one of two modes:
 1) Local computer (local mode): prefer downloading the Windows .exe, macOS .dmg,
-   or Linux .AppImage / .deb desktop installer directly from GitHub Releases v1.4.3
+   or Linux .AppImage / .deb desktop installer directly from GitHub Releases v1.4.4
    (the backend engine is bundled, so it runs on double-click); alternatively git clone
    the source and run start.bat / start.command / start.sh.
 2) Cloud server (vps mode): recommend Docker Compose or single-instance systemd
@@ -77,7 +77,7 @@ changing configuration, exposing public access, or performing high-risk actions.
 ```yaml
 repo: https://github.com/2094163043/CrewDeck
 release_latest: https://github.com/2094163043/CrewDeck/releases/latest
-release_tag_v1_4_3: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.3
+release_tag_v1_4_4: https://github.com/2094163043/CrewDeck/releases/tag/v1.4.4
 modes:
   local:
     intent: local desktop / personal computer

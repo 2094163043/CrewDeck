@@ -1070,6 +1070,9 @@ async def _kill_stopped_connection(conn, tokens) -> None:
 
 async def _verify_stop_reusable(conn, *, cancel_ok: bool, converged: bool) -> bool:
     """S5：仅当协议内 cancel 正常收敛、进程健康、/proc 无残留且历史 token 无残留才允许回池。"""
+    if getattr(conn, '_steer_used', False):
+        # 发生过 steer 的连接后台队列可能仍在运行，停止路径不得恢复为可复用。
+        return False
     if not cancel_ok or not converged:
         return False
     tokens = set(getattr(conn, 'used_turn_tokens', set()) or ())
@@ -1228,6 +1231,7 @@ async def run_pooled(
                         conn.reusable = False
                     if ((healthy or stop_safe) and reuse_pool and not unfinished_prompts
                             and not is_pool_draining()
+                            and not getattr(conn, '_steer_used', False)
                             and getattr(conn, 'reusable', True)
                             and (stop_event is None or not stop_event.is_set() or stop_safe)):
                         if turn_ctx is not None:
@@ -2081,6 +2085,8 @@ class AcpSessionRunner:
         async with self._steer_lock:
             old = self._ensure_steer_available()
             new = await self.prompt(item['text'], item.get('attachments') or [])
+            # 记录本轮发生过 steer，确保连接不回池且不误判为空回合。
+            setattr(self.conn, '_steer_used', True)
             self._register_steer(old, new, item)
             return new
 

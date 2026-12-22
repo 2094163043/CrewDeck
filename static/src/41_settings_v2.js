@@ -14,7 +14,7 @@
     dialog: { title: '对话与思考', desc: '发送方式、思考过程、自动压缩、思考翻译与标题总结', icon: 'message', domain: 'preferences' },
     notify: { title: '提醒与推送', desc: '页面与桌面提醒、长任务催办阈值、Bark / Webhook 与后台推送', icon: 'bell', domain: 'preferences' },
     shortcuts: { title: '快捷键', desc: '全局与设置内常用快捷键速查', icon: 'keyboard', domain: 'preferences' },
-    security: { title: '安全与客户端', desc: '管理工作台、登录密码与访问控制、多端客户端下载与更新源', icon: 'shield', domain: 'preferences' },
+    security: { title: '安全与客户端', desc: '管理工作台、登录密码与访问控制、多端客户端与 Hub 服务端更新', icon: 'shield', domain: 'preferences' },
     agents: { title: '引擎与账号', desc: 'CLI 引擎登录、多账号池管理、额度用尽自动切号与并发保底', icon: 'cpu', domain: 'runtime' },
     model_api: { title: 'API 与网关', desc: '自定义 API 渠道、本机网关对接与模型能力单价覆盖', icon: 'key', domain: 'runtime' },
     extensions: { title: '技能与 MCP', desc: 'Skills 技能、MCP 服务器与插件扩展市场', icon: 'puzzle', domain: 'runtime' },
@@ -133,6 +133,7 @@
     { tab: 'security', anchor: 'admin_panel', title: '管理工作台', desc: '在独立页面管理账号、节点订阅与服务状态', keywords: ['管理工作台', '管理台', '外链', '管理面板'] },
     { tab: 'security', anchor: 'security_access', title: '登录与访问控制', desc: '管理员用户名、密码、退出当前设备与注销全部公网设备', keywords: ['密码', '登录', '访问控制', '公网', '管理员', '注销', '退出登录', 'password', '账号与安全'] },
     { tab: 'security', anchor: 'client_apps', title: '客户端下载与更新源', desc: '多端客户端安装包、测试版通道与更新源配置', keywords: ['客户端', '下载', '更新源', '测试版', 'beta', '安装包', '多端'] },
+    { tab: 'security', anchor: 'hub_update', title: 'Hub 服务端更新', desc: '检查 GitHub Release 新版本、自动检查开关、自定义仓库与一键升级命令', keywords: ['Hub 更新', 'Hub 服务端更新', '服务端版本', '新版本提醒', 'GitHub Release', 'upgrade.sh', '升级命令', '服务端更新', '版本更新', '更新', '版本', 'Hub', 'GitHub', '升级', 'git pull', 'docker compose'] },
     // 智能体与引擎
     { tab: 'agents', anchor: 'show_unauth_engines', title: '在选模菜单中显示未登录项', desc: '关闭后仅展示已完成登录或配置密钥的服务', keywords: ['未登录', '选模菜单', '显示未登录', 'show_unauth_engines'] },
     { tab: 'agents', anchor: 'auto_switch_account', title: '额度用尽自动切号', desc: '账号额度用完（如 429）时自动切换到同渠道其他有额度账号', keywords: ['自动切号', '429', '额度用尽', '限流', '切换账号', 'auto_switch_account'] },
@@ -1201,7 +1202,210 @@
       </section>`;
   }
 
-  // (6) 安全与客户端：管理工作台、登录访问控制与客户端下载。
+  // —— Hub 服务端更新卡片（与 82_native_client_bridge 的共享状态对接） ——
+  function hubUpdateCardVersion(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    return /^v/i.test(raw) ? raw : `v${raw}`;
+  }
+
+  function hubUpdateCardSafeReleaseUrl(value) {
+    if (typeof hubUpdateSafeReleaseUrl === 'function') return hubUpdateSafeReleaseUrl(value);
+    const raw = String(value == null ? '' : value).trim();
+    return /^https:\/\/github\.com\//i.test(raw) ? raw : '';
+  }
+
+  function hubUpdateCardStatus(data, loading) {
+    if (loading) return { key: 'checking', label: '检查中…' };
+    if (!data) return { key: 'idle', label: '尚未检查' };
+    if (data.status === 'disabled') return { key: 'disabled', label: '未启用' };
+    if (data.status === 'offline') return { key: 'offline', label: '离线未检' };
+    if (data.status === 'rate_limited') return { key: 'error', label: 'GitHub 限流' };
+    if (data.status === 'not_found') return { key: 'error', label: '未找到仓库' };
+    if (data.status === 'error') return { key: 'error', label: '检查失败' };
+    if (data.has_update === true && data.latest_version) {
+      return { key: 'update', label: `发现新版本 ${hubUpdateCardVersion(data.latest_version)}` };
+    }
+    return { key: 'ok', label: '已是最新' };
+  }
+
+  function hubUpdateCardFormatCheckedAt(value) {
+    const ts = Number(value) || 0;
+    if (!ts) return '尚未检查';
+    const ms = ts < 1e12 ? ts * 1000 : ts;
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return '尚未检查';
+    try {
+      const formatted = new Intl.DateTimeFormat('zh-CN', {
+        timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hour12: false
+      }).format(date);
+      return `${formatted.replace(/\//g, '-')}（UTC+8）`;
+    } catch (_) {
+      const shifted = new Date(ms + 8 * 60 * 60 * 1000);
+      const pad = num => String(num).padStart(2, '0');
+      return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}（UTC+8）`;
+    }
+  }
+
+  function hubUpdateCardNotesLines(data) {
+    if (!data || typeof data !== 'object') return [];
+    const stripListPrefix = line => {
+      let s = String(line == null ? '' : line).trim();
+      while (/^(?:[-*•]+|\d+[.)])\s+/.test(s)) s = s.replace(/^(?:[-*•]+|\d+[.)])\s+/, '').trim();
+      return s;
+    };
+    const rawLines = Array.isArray(data.notes_lines) && data.notes_lines.length
+      ? data.notes_lines
+      : String(data.notes || '').split(/\r?\n/);
+    return rawLines.map(stripListPrefix).filter(Boolean);
+  }
+
+  function renderHubUpdateCardBodyHtml() {
+    const snapshot = (typeof getHubUpdateState === 'function' ? getHubUpdateState() : null) || {};
+    const data = snapshot.data && typeof snapshot.data === 'object' ? snapshot.data : null;
+    const loading = snapshot.loading === true;
+    const status = hubUpdateCardStatus(data, loading);
+    const current = hubUpdateCardVersion(data && data.current_version) || '—';
+    const latest = hubUpdateCardVersion(data && data.latest_version) || '—';
+    const checkedRaw = data && data.checked_at ? Number(data.checked_at) : (Number(snapshot.checkedAt) || 0);
+    const checkedText = hubUpdateCardFormatCheckedAt(checkedRaw);
+    const enabled = !data || data.enabled !== false;
+    const repo = String((data && data.github_repo) || '2094163043/CrewDeck');
+    const deployMode = String((data && data.deploy_mode) || 'archive');
+    const dismissedRaw = String(snapshot.dismissedVersion || (typeof getHubUpdateDismissedVersion === 'function' ? getHubUpdateDismissedVersion() : '') || '').trim();
+    const dismissed = dismissedRaw ? hubUpdateCardVersion(dismissedRaw) : '';
+    const commandsRaw = data && data.upgrade_commands && typeof data.upgrade_commands === 'object' ? data.upgrade_commands : {};
+    const commands = {
+      script: String(commandsRaw.script || '').trim() || 'bash scripts/upgrade.sh',
+      git: String(commandsRaw.git || '').trim() || 'git pull --ff-only && .venv/bin/pip install -r requirements.txt',
+      docker: String(commandsRaw.docker || '').trim() || 'docker compose pull && docker compose up -d'
+    };
+    const recommended = deployMode === 'docker' ? 'docker' : deployMode === 'git' ? 'git' : 'script';
+    const deployLabel = deployMode === 'docker' ? 'Docker' : deployMode === 'git' ? 'Git 源码' : '归档/脚本';
+    const notesLines = hubUpdateCardNotesLines(data);
+    const shownNotes = notesLines.slice(0, 20);
+    const notesHtml = shownNotes.length
+      ? `<ul class="hub-update-notes-list">${shownNotes.map(line => `<li>${escapeHtml(line)}</li>`).join('')}</ul>`
+      : '<p class="hub-update-notes-empty">暂无更新日志，可前往 GitHub Release 查看完整说明。</p>';
+    const moreNotes = notesLines.length > shownNotes.length
+      ? `<p class="hub-update-notes-more">其余 ${notesLines.length - shownNotes.length} 行请前往 GitHub Release 查看</p>` : '';
+    const fallbackRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? repo : '2094163043/CrewDeck';
+    const releaseUrl = hubUpdateCardSafeReleaseUrl(data && data.release_url) || `https://github.com/${fallbackRepo}/releases`;
+    const commandItems = [
+      ['script', '一键升级脚本', '适用于源码包 / 归档部署'],
+      ['git', '源码升级', '适用于 Git 克隆部署'],
+      ['docker', 'Docker 升级', '适用于 Docker Compose 部署']
+    ].map(([key, label, hint]) => {
+      const isRecommended = key === recommended;
+      return `<div class="hub-update-command${isRecommended ? ' is-recommended' : ''}" data-hub-update-item="${key}">
+        <div class="hub-update-command-head">
+          <strong>${escapeHtml(label)}</strong>
+          ${isRecommended ? '<span class="hub-update-recommend">推荐 · 当前部署方式</span>' : ''}
+          <span class="hub-update-command-hint">${escapeHtml(hint)}</span>
+          <button type="button" class="soft-btn is-sm hub-update-copy-btn" data-hub-update-copy="${key}">复制</button>
+        </div>
+        <pre class="hub-update-command-code"><code id="hubUpdateCommand-${key}">${escapeHtml(commands[key])}</code></pre>
+      </div>`;
+    }).join('');
+    const ignoredHtml = dismissed
+      ? `<div class="hub-update-ignored" id="hubUpdateIgnoredRow"><span>已忽略 ${escapeHtml(dismissed)}</span><button type="button" class="soft-btn is-xs" data-hub-update-action="restore-ignored">恢复提醒</button></div>`
+      : '';
+    const guideOpen = data && data.has_update === true ? ' open' : '';
+    const releaseName = data && data.release_name
+      ? data.release_name
+      : (data && data.latest_version ? hubUpdateCardVersion(data.latest_version) : '更新日志');
+    return `<div class="setting-card-head hub-update-head">
+      <div class="hub-update-heading">
+        <h4>Hub 服务端更新</h4>
+        <p class="hub-update-lead">检查 GitHub Release 上的 Hub 服务端新版本，开源下载到本地或自建部署也可及时收到升级提示。</p>
+      </div>
+      <div class="setting-card-actions hub-update-head-actions">
+        <span id="hubUpdateStatusBadge" class="hub-update-status is-${status.key}">${escapeHtml(status.label)}</span>
+        <button type="button" id="hubUpdateCheckBtn" class="soft-btn hub-update-check-btn${loading ? ' is-loading' : ''}" data-hub-update-action="check"${loading ? ' disabled aria-busy="true"' : ''}><span data-hub-update-check-label>${loading ? '检查中…' : '立即检查'}</span></button>
+      </div>
+    </div>
+    <div class="hub-update-meta" id="hubUpdateMeta">
+      <span class="hub-update-meta-item"><small>当前版本</small><strong class="mono">${escapeHtml(current)}</strong></span>
+      <span class="hub-update-meta-item"><small>最新版本</small><strong class="mono">${escapeHtml(latest)}</strong></span>
+      <span class="hub-update-meta-item"><small>上次检查</small><strong>${escapeHtml(checkedText)}</strong></span>
+      <span class="hub-update-meta-item"><small>部署方式</small><strong>${escapeHtml(deployLabel)}</strong></span>
+    </div>
+    ${ignoredHtml}
+    <form class="hub-update-config" data-hub-update-form novalidate>
+      <label class="hub-update-check"><input type="checkbox" id="hubUpdateEnabledInput" name="enabled"${enabled ? ' checked' : ''} /><span>自动检查新版本（登录后延迟 4 秒静默检查，之后每 6 小时复检）</span></label>
+      <label class="hub-update-field"><span>GitHub 仓库</span><input class="soft-input mono" id="hubUpdateRepoInput" name="github_repo" type="text" value="${escapeHtml(repo)}" placeholder="2094163043/CrewDeck" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" autocomplete="off" spellcheck="false" /></label>
+      <button type="submit" id="hubUpdateSaveBtn" class="soft-btn is-accent hub-update-save-btn" data-hub-update-action="save">保存</button>
+    </form>
+    <details class="hub-update-guide" id="hubUpdateGuideFold"${guideOpen}>
+      <summary>更新内容与升级指引</summary>
+      <div class="hub-update-guide-body">
+        <div class="hub-update-release-row">
+          <strong>${escapeHtml(releaseName)}</strong>
+          <a class="soft-btn is-sm hub-update-release-link" id="hubUpdateReleaseLinkCard" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">在新标签页查看 GitHub Release</a>
+        </div>
+        ${notesHtml}${moreNotes}
+        <div class="hub-update-commands">${commandItems}</div>
+      </div>
+    </details>`;
+  }
+
+  function renderHubUpdateCardHtml() {
+    return `<section id="hubUpdateCard" class="setting-card hub-update-card" data-v2-anchor="hub_update" tabindex="-1"><div id="hubUpdateCardBody">${renderHubUpdateCardBodyHtml()}</div></section>`;
+  }
+
+  function refreshHubUpdateCard() {
+    const card = $('hubUpdateCard');
+    if (!card) return;
+    const body = card.querySelector('#hubUpdateCardBody');
+    if (!body) return;
+    const fold = card.querySelector('#hubUpdateGuideFold');
+    const wasOpen = fold ? Boolean(fold.open) : null;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const activeId = active && card.contains && card.contains(active) ? active.id : '';
+    body.innerHTML = renderHubUpdateCardBodyHtml();
+    const nextFold = card.querySelector('#hubUpdateGuideFold');
+    if (nextFold && wasOpen !== null) nextFold.open = wasOpen;
+    if (typeof ensureV2ExternalLinks === 'function') ensureV2ExternalLinks(card);
+    if (activeId) {
+      const next = card.querySelector('#' + String(activeId).replace(/([^\w-])/g, '\\$1'));
+      if (next && typeof next.focus === 'function') {
+        try { next.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
+  }
+
+  async function hubUpdateSubmitForm(form) {
+    if (!form) return;
+    const button = form.querySelector('#hubUpdateSaveBtn');
+    const enabledInput = form.querySelector('#hubUpdateEnabledInput');
+    const repoInput = form.querySelector('#hubUpdateRepoInput');
+    const enabled = enabledInput ? enabledInput.checked !== false : true;
+    const repo = String(repoInput ? repoInput.value : '').trim();
+    if (repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      if (typeof showToast === 'function') showToast('GitHub 仓库格式应为 owner/repo');
+      try { if (repoInput && typeof repoInput.focus === 'function') repoInput.focus(); } catch (_) {}
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+      button.dataset.hubUpdateOriginalLabel = button.textContent;
+      button.textContent = '保存中…';
+    }
+    try {
+      if (typeof saveHubUpdateConfig === 'function') await saveHubUpdateConfig({ enabled, github_repo: repo });
+      else if (typeof showToast === 'function') showToast('当前环境暂不支持保存 Hub 更新设置');
+    } finally {
+      if (button && button.isConnected !== false) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+        button.textContent = button.dataset.hubUpdateOriginalLabel || '保存';
+      }
+    }
+  }
+
+  // (6) 安全与客户端：管理工作台、登录访问控制、客户端下载与 Hub 服务端更新。
   function renderV2SecurityContent() {
     const adminPanelUrl = String(state.adminPanelUrl || '').trim();
     const showAdminCard = (typeof serverSettingsVisible === 'function' ? serverSettingsVisible('show_admin_panel') : true) && /^https?:\/\//i.test(adminPanelUrl);
@@ -1209,9 +1413,11 @@
       ? `<section class="setting-card setting-link-card" data-v2-anchor="admin_panel"><div class="setting-copy"><h4>管理工作台</h4><p>在独立页面管理账号、节点订阅与服务状态。</p></div><a class="soft-btn is-accent" href="${escapeHtml(adminPanelUrl)}" target="_blank" rel="noopener">打开管理工作台</a></section>`
       : '';
     const clientPanel = typeof renderClientAppsPanel === 'function' ? renderClientAppsPanel() : '';
+    const hubUpdateCard = typeof renderHubUpdateCardHtml === 'function' ? renderHubUpdateCardHtml() : '';
     return `${adminCard}
       <section class="setting-card" data-v2-anchor="security_access"><div class="setting-card-head"><h4>登录与访问控制</h4></div><div id="securityPaneBody">${securityContent()}</div></section>
-      <div data-v2-anchor="client_apps">${clientPanel}</div>`;
+      <div data-v2-anchor="client_apps">${clientPanel}</div>
+      ${hubUpdateCard}`;
   }
 
   // 智能体引擎卡片统一渲染辅助：内置 CLI 与已启用外部 CLI 共用卡片范式。
@@ -1480,7 +1686,7 @@
         ${renderV2GroupHead('自定义 API 渠道', String(providers.length), '')}
         ${providerCards || renderV2Empty('尚未添加渠道。点击右上角「+ 新增 API 渠道」创建。')}
       </section>
-      ${showGateways ? `<section id="gatewayDiscoverCard" class="quota-card gw-card" data-v2-anchor="gateway_discover">${typeof renderGatewayDiscover === 'function' ? renderGatewayDiscover() : ''}</section>` : ''}
+      ${showGateways ? `<section id="gatewayDiscoverCard" class="v2-group gw-card gw-v2-section" data-v2-anchor="gateway_discover">${typeof renderGatewayDiscover === 'function' ? renderGatewayDiscover() : ''}</section>` : ''}
       <section class="v2-group" data-v2-anchor="model_meta">
         ${renderV2GroupHead('模型能力与单价覆盖', String(metaEntries.length), '<button type="button" class="soft-btn is-sm" data-v2-open-sub="model-meta">+ 新增覆盖</button>')}
         ${metaCards || renderV2Empty('尚未覆盖模型能力或单价，计费与上下文窗口沿用内置目录。')}
@@ -2630,8 +2836,15 @@
       if (typeof stopImStatusPolling === 'function') stopImStatusPolling();
       if (typeof stopImQrPolling === 'function') stopImQrPolling();
     }
-    if (tab === 'security' && typeof loadClientAppsData === 'function') {
-      void loadClientAppsData(false).then(() => ensureV2ExternalLinks($('clientAppsSection'))).catch(() => {});
+    if (tab === 'security') {
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      if (typeof checkHubUpdate === 'function' && typeof getHubUpdateState === 'function') {
+        const hubState = getHubUpdateState() || {};
+        if (!hubState.data && !hubState.loading) void checkHubUpdate(false, { manual: false });
+      }
+      if (typeof loadClientAppsData === 'function') {
+        void loadClientAppsData(false).then(() => ensureV2ExternalLinks($('clientAppsSection'))).catch(() => {});
+      }
     }
     ensureV2ExternalLinks($('sheetPanel'));
   }
@@ -2907,6 +3120,68 @@
         else if (action === 'disable') setSettingsV2LabEnabled(false, { persistRemote: false, reopen: true });
         else if (action === 'global-on') setSettingsV2LabEnabled(true, { persistRemote: true, reopen: true });
         else if (action === 'global-off') setSettingsV2LabEnabled(false, { persistRemote: true, reopen: true, clearLocal: true });
+        return;
+      }
+
+      // Hub 服务端更新卡片：立即检查 / 恢复已忽略版本 / 保存设置 / 复制升级命令。
+      const hubUpdateAction = target.closest('[data-hub-update-action]');
+      if (hubUpdateAction) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        const action = String(hubUpdateAction.dataset.hubUpdateAction || '');
+        if (action === 'check') {
+          if (hubUpdateAction.disabled) return;
+          const label = hubUpdateAction.querySelector('[data-hub-update-check-label]');
+          hubUpdateAction.disabled = true;
+          hubUpdateAction.setAttribute('aria-busy', 'true');
+          hubUpdateAction.classList.add('is-loading');
+          if (label) label.textContent = '检查中…';
+          void (async () => {
+            try {
+              if (typeof checkHubUpdate === 'function') await checkHubUpdate(true, { manual: true });
+              else if (typeof showToast === 'function') showToast('当前环境暂不支持检查 Hub 更新');
+            } finally {
+              if (hubUpdateAction.isConnected !== false) {
+                hubUpdateAction.disabled = false;
+                hubUpdateAction.removeAttribute('aria-busy');
+                hubUpdateAction.classList.remove('is-loading');
+                if (label) label.textContent = '立即检查';
+              }
+            }
+          })();
+        } else if (action === 'restore-ignored') {
+          if (typeof clearIgnoredHubVersion === 'function') clearIgnoredHubVersion();
+          if (typeof showToast === 'function') showToast('已恢复该版本提醒');
+        } else if (action === 'save') {
+          void hubUpdateSubmitForm(hubUpdateAction.closest('form'));
+        }
+        return;
+      }
+      const hubUpdateCopy = target.closest('[data-hub-update-copy]');
+      if (hubUpdateCopy) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        const item = hubUpdateCopy.closest('[data-hub-update-item]');
+        const code = item ? item.querySelector('code') : null;
+        const text = code ? String(code.textContent || '') : '';
+        if (!text) return;
+        const original = hubUpdateCopy.dataset.hubUpdateCopyLabel || hubUpdateCopy.textContent;
+        hubUpdateCopy.dataset.hubUpdateCopyLabel = original;
+        const copiedTask = typeof copyV2Text === 'function' ? copyV2Text(text) : Promise.resolve(false);
+        void Promise.resolve(copiedTask).then(copied => {
+          hubUpdateCopy.textContent = copied ? '已复制 ✓' : '复制失败';
+          hubUpdateCopy.classList.toggle('is-copied', Boolean(copied));
+          if (typeof showToast === 'function') showToast(copied ? '已复制升级命令' : '复制失败，请手动选择命令文本');
+          if (typeof setTimeout === 'function') {
+            setTimeout(() => {
+              if (hubUpdateCopy.isConnected === false) return;
+              hubUpdateCopy.textContent = original;
+              hubUpdateCopy.classList.remove('is-copied');
+            }, 1800);
+          }
+        }).catch(() => {});
         return;
       }
 
@@ -3417,6 +3692,13 @@
     document.addEventListener('submit', event => {
       const form = event.target;
       if (!form || form.tagName !== 'FORM') return;
+      if (form.matches('[data-hub-update-form]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        void hubUpdateSubmitForm(form);
+        return;
+      }
       if (!isSettingsV2Enabled() || typeof isSettingsSheetOpen !== 'function' || !isSettingsSheetOpen()) return;
       if (form.dataset.v2EntityForm) {
         event.preventDefault();

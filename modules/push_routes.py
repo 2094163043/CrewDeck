@@ -21,7 +21,7 @@ async def _object_body(request: Request) -> dict[str, Any]:
 
 
 def register_push_routes(app: FastAPI, push_hub: PushHubManager | None) -> None:
-    """注册推送配置、订阅、退订与测试共 6 个路由。"""
+    """注册推送配置、订阅、退订、测试与展示判定共 7 个路由。"""
 
     def require_hub() -> PushHubManager:
         if push_hub is None:
@@ -66,6 +66,15 @@ def register_push_routes(app: FastAPI, push_hub: PushHubManager | None) -> None:
     async def delete_push_subscription(sub_id: str):
         try:
             return require_hub().remove_subscription(sub_id=sub_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get('/api/push/should-display')
+    async def should_display_push(scope: str = 'cloud', id: str = '', tag: str = '', mid: str = ''):
+        # 供前端/Service Worker 在弹通知前查询：已读、已确认或已被新消息覆盖时静默跳过。
+        try:
+            return require_hub().should_display_notification(
+                scope=scope, target_id=id, tag=tag, message_id=mid or None)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

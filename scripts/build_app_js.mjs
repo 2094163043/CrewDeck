@@ -363,6 +363,17 @@ export function slimJs(source) {
   return out.join('\n') + '\n';
 }
 
+// 将 shell 版本键写入或更新到 <html ...> 标签的 data-shell-key 属性，供无 crypto.subtle 环境比对。
+export function applyHtmlShellKey(html, swHash) {
+  const shellKey = `tailai-shell-${swHash}`;
+  return String(html).replace(/<html\b[^>]*>/i, tag => {
+    if (/\bdata-shell-key\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i.test(tag)) {
+      return tag.replace(/\bdata-shell-key\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `data-shell-key="${shellKey}"`);
+    }
+    return tag.replace(/\s*>$/, ` data-shell-key="${shellKey}">`);
+  });
+}
+
 // 安全 CSS 瘦身：跳过引号字符串，剔除 /*...*/ 注释，去除首尾冗余空白与空行（保留 calc() 运算符空格）。
 function slimCss(css) {
   let noComments = '';
@@ -436,7 +447,8 @@ async function main() {
   const swHash = shortHash(Buffer.from(`${jsHash}:${cssHash}`));
 
   const htmlOrig = readFileSync(asset('index.html'), 'utf8');
-  const htmlNext = htmlOrig
+  // 先同步 <html> 标签上的 data-shell-key 与 swHash，再回写静态资源版本参数。
+  const htmlNext = applyHtmlShellKey(htmlOrig, swHash)
     .replace(/\/static\/app\.css\?[^"'\s>]+/g, `/static/app.css?v=${cssHash}`)
     .replace(/\/static\/app\.js\?[^"'\s>]+/g, `/static/app.js?v=${jsHash}`);
 

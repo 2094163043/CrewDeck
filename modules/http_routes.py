@@ -30,6 +30,7 @@ from .attachments import (
 from . import thread_history, inbox_core, interactive_questions
 from . import host_metrics, subagent_questions
 from . import client_releases as cr
+from . import hub_updates as hu
 from . import push_routes as pr
 from . import im_routes as imr
 from .reminder_routes import register_reminder_routes
@@ -2686,6 +2687,8 @@ def build_api_app(
     )
     her.register_hub_extension_routes(app, db=db, get_allowed_workspaces=_registered_workspaces, dots=dots)
     cr.register_client_release_routes(app, db=db)
+    # Hub 服务端更新检查与配置：认证沿用全局中间件，与 /api/settings 保持一致。
+    hu.register_hub_update_routes(app, db=db)
     pr.register_push_routes(app, push_hub=push_hub)
     imr.register_im_routes(app, im_hub=im_hub)
     # 阶段六：挂载浏览器观察窗路由，快照更新仅向对应会话 WS 订阅者推送轻量事件。
@@ -6142,7 +6145,19 @@ def build_api_app(
             raise HTTPException(422, '请提供会话和消息编号')
         await asyncio.to_thread(db.ack_inbox, {item['thread_id']: item['message_id'] for item in items}, body.get('mark_read', False))
         snapshots.clear()
+        # 任意设备确认待办后同步标记对应提问已查看，停止其它设备重复催办。
+        if reminder_service is not None:
+            for tid in dict.fromkeys(str(item['thread_id']) for item in items):
+                try:
+                    mark_viewed = getattr(reminder_service, 'mark_question_viewed', None)
+                    if callable(mark_viewed):
+                        mark_viewed(tid)
+                except Exception:
+                    pass
         runner.broadcast_global({'type': 'inbox_updated'})
+        # 广播已确认条目与最新回执，供其它在线设备立即静默旧通知。
+        runner.broadcast_global(dict(type='inbox_ack', items=items,
+                                     acks=db.get_setting('inbox_acks') or {}))
         summary = await asyncio.to_thread(inbox_core.build_inbox_summary, db, runner, 0)
         return {'ok': True, 'counts': summary['counts'], 'acks': summary['acks']}
 
@@ -6796,6 +6811,14 @@ def build_api_app(
         thread = db.mark_thread_read(thread_id)
         if not thread:
             raise HTTPException(404, '对话不存在')
+        # 任意设备已读后标记当前提问已查看，避免其它设备继续重复催办。
+        if reminder_service is not None:
+            try:
+                mark_viewed = getattr(reminder_service, 'mark_question_viewed', None)
+                if callable(mark_viewed):
+                    mark_viewed(thread_id)
+            except Exception:
+                pass
         runner.broadcast_global(dict(type='thread_read', thread_id=thread_id))
         return dict(ok=True, thread=_thread_payload(thread))
 

@@ -1003,14 +1003,24 @@
       subscription = await registration.pushManager.subscribe({userVisibleOnly: true, applicationServerKey});
       keys = readSubscriptionKeys(subscription);
     }
+    let replaceSubId = '';
+    try {
+      if (typeof localStorage !== 'undefined') replaceSubId = localStorage.getItem('tailai_push_sub_id') || '';
+    } catch (_) {}
+    const pushDeviceId = typeof getLocalPushDeviceId === 'function' ? getLocalPushDeviceId() : '';
     const res = await apiFetch('/api/push/subscriptions', {method: 'POST', silent: true, body: JSON.stringify({
       endpoint: subscription.endpoint,
       keys,
       user_agent: navigator.userAgent || '',
       label: env.deviceLabel,
-      platform: env.platform
+      platform: env.platform,
+      device_id: pushDeviceId,
+      replace_id: replaceSubId
     })});
     state.localPushEndpoint = subscription.endpoint || '';
+    if (typeof computePushEndpointHash === 'function') {
+      state.localPushEndpointHash = subscription.endpoint ? await computePushEndpointHash(subscription.endpoint) : '';
+    }
     setLocalPushSubId(res?.subscription?.id);
     saveUiPrefs({browser_notify: true});
     await loadPushConfig(true);
@@ -1025,6 +1035,7 @@
     const endpoint = subscription?.endpoint || state.localPushEndpoint || '';
     if (subscription && typeof subscription.unsubscribe === 'function') await subscription.unsubscribe();
     state.localPushEndpoint = '';
+    state.localPushEndpointHash = '';
     setLocalPushSubId('');
     await apiFetch('/api/push/unsubscribe', {method: 'POST', silent: true, body: JSON.stringify({endpoint})});
     await loadPushConfig(true);
@@ -3606,11 +3617,14 @@
     } catch (_) {}
     return true;
   }
-  function markThreadRead(id) {
+  function markThreadRead(id, options = {}) {
+    // 透传保留任务卡片选项，避免自动已读把右上角刚弹出的完成卡片秒缩回去。
+    closeSystemNotificationsForTarget('cloud', id, options);
     if (!clearThreadUnread(state.threads.find(item=>item.id===id))) return;
     apiFetch('/api/threads/'+encodeURIComponent(id)+'/read',{method:'POST',body:'{}',silent:true}).catch(()=>{});
   }
   function clearPcSessionUnread(id) {
+    closeSystemNotificationsForTarget('pc', id);
     if (!state.pcUnreadDone.has(id)) return;
     const item=state.pcSessions.find(item => item.id === id),wasFolderUnreadDone=isFolderUnreadDone(item,true);
     rememberDoneRead(item, true);
@@ -4119,6 +4133,53 @@
     }
     if (handleUsageEvent(msg)) return;
     if(msg.type==='inbox_updated'){refreshInbox();return;}
+    if(msg.type==='inbox_ack'){
+      // 跨设备已确认回执：合并远端 ack 并撤回本机残留通知与待办项。
+      const ackedIds=new Set();
+      const mergeAck=(threadId,info)=>{
+        const tid=String(threadId || '');
+        if(!tid)return;
+        let ack=null;
+        if(info && typeof info==='object' && !Array.isArray(info)){
+          const mid=info.mid ?? info.message_id ?? info.last_msg_id ?? null;
+          const ts=info.ts ?? info.updated_at ?? msg.updated_at ?? null;
+          ack={mid,ts};
+        }else if(info !== undefined && info !== null && info !== ''){
+          ack={mid:info,ts:msg.updated_at ?? null};
+        }else if(msg.message_id !== undefined || msg.last_msg_id !== undefined || msg.updated_at !== undefined){
+          ack={mid:msg.message_id ?? msg.last_msg_id ?? null,ts:msg.updated_at ?? null};
+        }
+        if(ack)inboxAcks[tid]=ack;
+        ackedIds.add(tid);
+        const row=state.threads.find(item=>item.id===tid);
+        if(row){
+          row.inbox_manual=false;
+          if('inbox_kind' in row && (row.last_msg_id == null || ack?.mid == null || row.last_msg_id === ack.mid)){
+            row.inbox_kind=null;
+            row.inbox_excerpt='';
+          }
+          if(msg.mark_read===true || msg.markRead===true)row.unread_done=0;
+        }
+      };
+      if(msg.acks && typeof msg.acks==='object' && !Array.isArray(msg.acks)){
+        for(const [tid,info] of Object.entries(msg.acks))mergeAck(tid,info);
+      }else if(Array.isArray(msg.acks)){
+        for(const item of msg.acks)if(item)mergeAck(item.thread_id ?? item.id,item);
+      }
+      if(Array.isArray(msg.items)){
+        for(const item of msg.items)if(item)mergeAck(item.thread_id ?? item.id,item);
+      }
+      if(Array.isArray(msg.thread_ids)){
+        for(const tid of msg.thread_ids)mergeAck(tid,msg);
+      }
+      if(msg.thread_id)mergeAck(msg.thread_id,msg);
+      if(!ackedIds.size && msg.id)mergeAck(msg.id,msg);
+      try{localStorage.setItem(inboxAckKey,JSON.stringify(inboxAcks));}catch(_){}
+      for(const tid of ackedIds)inboxRemote?.delete(tid);
+      if(ackedIds.size)closeSystemNotificationsForTargets('cloud',ackedIds);
+      paintInbox();
+      return;
+    }
     // 处理常驻主动任务 (Dots) 状态变更广播，实时刷新概览与已打开的面板
     if(msg.type==='dots_updated'){
       if(msg.summary) state.dotsSummary = msg.summary;
@@ -4212,6 +4273,11 @@
     if(msg.type==='thread_state')state.threadsVersion='';
     const changedRows = new Set();
     if(msg.type==='thread_read'){
+      if(msg.thread_id){
+        // 当前聚焦会话的已读回声来自本页自动标已读，保留右上角任务卡片避免刚弹出就缩回。
+        const focusedEcho=msg.thread_id===state.activeThreadId&&pageFocused();
+        closeSystemNotificationsForTarget('cloud',msg.thread_id,{keepTaskPopups:focusedEcho});
+      }
       const target = state.threads.find(item=>item.id===msg.thread_id);
       if (clearThreadUnread(target)) {
         if (target && target.inbox_kind === 'unread_done') {
@@ -4244,20 +4310,39 @@
         if (runningOnly && quickFilterScope === 'cloud' && prevRunning && !isThreadRunning(thread, false) && !runningViewOrder.has(thread.id)) {
           runningViewOrder.set(thread.id, false);
         }
-        if(msg.type==='thread_state'&&!msg.compact_result)notifyInbox(thread,msg.finished_status||(wasTurnRunning&&!thread.running?thread.last_status:null));
+        if(msg.type==='thread_state'&&!msg.compact_result){
+          const finishedSignal=msg.finished_status||(wasTurnRunning&&!thread.running?thread.last_status:null);
+          if(finishedSignal)notifyInbox(thread,finishedSignal);
+        }
         syncSidebarLiveProgress(thread);
-        if(thread.id===state.activeThreadId && visiblePage())markThreadRead(thread.id);
+        // 仅窗口真正聚焦时才自动标已读，且保留右上角任务卡片让其停留满倒计时。
+        if(thread.id===state.activeThreadId && pageFocused())markThreadRead(thread.id,{keepTaskPopups:true});
         updatedThreads.push(thread);
       }
       // 直接复用随 events_snapshot / thread_state 下发的 inbox_kind/inbox_excerpt，消除每次事件反打 /api/inbox。
       syncInboxFromThreads(updatedThreads, msg.type === 'events_snapshot');
+      if(msg.type==='events_snapshot'){
+        // 全量快照里的已读会话统一批量清理系统通知栏残留。
+        const readIds=updatedThreads
+          .filter(item=>item?.id && Number(item.unread_done)===0 && !inferredInbox(item))
+          .map(item=>String(item.id));
+        if(readIds.length)closeSystemNotificationsForTargets('cloud',readIds);
+      }
     }else return;
     renderThreads(changedRows);
   }
   let eventsDelay=1000;
   const inboxLabels={needs_confirm:'待确认',interrupted:'中断/异常',unread_done:'跑完未看'};
   const inboxPrompts={needs_confirm:'确认，请按此方案直接执行并验证。',interrupted:'上一轮中途中断了，请核对当前状态并接着继续完成。'};
-  const inboxAckKey='tailai_inbox_acks', notifiedInbox=new Set(), busyInbox=new Set();
+  const inboxAckKey='tailai_inbox_acks', notifiedInboxKey='tailai_notified_inbox_v1', busyInbox=new Set();
+  // 启动时恢复最近已弹键，避免刷新后把其他设备已读的旧消息重新补弹。
+  const notifiedInbox=new Set();
+  try{
+    const saved=JSON.parse(localStorage.getItem(notifiedInboxKey)||'[]');
+    if(Array.isArray(saved)){
+      for(const key of saved.slice(-256))if(typeof key==='string'&&key)notifiedInbox.add(key);
+    }
+  }catch(_){}
   let inboxAcks={}, inboxRemote=null, inboxEpoch=0, inboxFilter='all', inboxOnly=false;
   let runningOnly = false, doneOnly = false, quickFilterScope = state.sideScope;
   const runningViewOrder = new Map(), doneReadInView = new Set();
@@ -4615,8 +4700,90 @@
   }
   const notifiedPopup=new Set(), taskCards=new Set();
   const pageFocused=()=>typeof document==='undefined'||(!document.hidden&&(typeof document.hasFocus!=='function'||document.hasFocus()));
-  function rememberTask(seen,key){seen.add(key);if(seen.size>512)seen.delete(seen.values().next().value);}
+  // 判断页面当前是否正聚焦查看指定目标会话，供 Service Worker 无 URL hash 时实时询问免弹。
+  function isViewingNotificationTarget(scope,id){
+    if(!pageFocused())return false;
+    if(scope==='cloud')return !state.activePcSessionId&&String(state.activeThreadId||'')===String(id);
+    if(scope==='pc')return String(state.activePcSessionId||'')===String(id);
+    return false;
+  }
+  // 窗口重新获得焦点时自动消除当前活跃会话未读绿点与系统通知栏残留，但保留右上角任务卡片。
+  if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
+    window.addEventListener('focus',()=>{
+      const id=state.activeThreadId;
+      if(!id||state.activePcSessionId||!pageFocused())return;
+      const thread=state.threads.find(item=>item.id===id)||(state.activeThread?.id===id?state.activeThread:null);
+      if(Number(thread?.unread_done)>0)markThreadRead(id,{keepTaskPopups:true});
+    });
+  }
+  // 已弹记录统一维护：notifiedInbox 额外持久化最近 256 条，避免刷新后重复补弹旧消息。
+  function rememberTask(seen,key){
+    if(seen===notifiedInbox&&seen.has(key))seen.delete(key);
+    seen.add(key);
+    if(seen.size>512)seen.delete(seen.values().next().value);
+    if(seen===notifiedInbox){
+      while(seen.size>256)seen.delete(seen.values().next().value);
+      try{
+        if(typeof localStorage!=='undefined'&&typeof localStorage.setItem==='function'){
+          localStorage.setItem(notifiedInboxKey,JSON.stringify(Array.from(seen)));
+        }
+      }catch(_){}
+    }
+  }
+  function persistNotifiedInbox(){
+    try{
+      if(typeof localStorage!=='undefined'&&typeof localStorage.setItem==='function'){
+        localStorage.setItem(notifiedInboxKey,JSON.stringify(Array.from(notifiedInbox)));
+      }
+    }catch(_){}
+  }
   function dismissTaskPopups(scope,id){for(const card of taskCards)if(card.scope===scope&&card.id===id)card.remove();}
+  const SYSTEM_NOTIFY_BANNER_GRACE_MS=8000;
+  // 批量撤回指定目标的系统通知与右上角卡片，只发起一次 getNotifications 查询。
+  function closeSystemNotificationsForTargets(scope,ids,options={}){
+    const targetIds=new Set(Array.from(ids||[]).map(id=>String(id||'')).filter(Boolean));
+    if(!targetIds.size)return Promise.resolve();
+    // 需要保留右上角任务完成卡片时，仅清理系统通知栏残留，不动页面卡片倒计时。
+    const keepTaskPopups=Boolean(options&&options.keepTaskPopups===true);
+    if(!keepTaskPopups)for(const id of targetIds)dismissTaskPopups(scope,id);
+    try{
+      const container=typeof navigator!=='undefined'?navigator.serviceWorker:null;
+      if(!container||typeof container.getRegistration!=='function')return Promise.resolve();
+      return Promise.resolve(container.getRegistration()).then(async reg=>{
+        if(!reg||typeof reg.getNotifications!=='function')return;
+        const notes=await reg.getNotifications();
+        const prefix='tailai:'+scope+':';
+        for(const note of notes||[]){
+          const noteData=note?.data||{};
+          const sameTarget=noteData.scope===scope&&targetIds.has(String(noteData.id||''));
+          let sameTag=false;
+          const tag=String(note?.tag||'');
+          if(!sameTarget&&tag.startsWith(prefix)){
+            for(const id of targetIds){
+              if(tag.startsWith(prefix+id+':')){sameTag=true;break;}
+            }
+          }
+          if(sameTarget||sameTag){
+            const shownAt=Number(note?.data?.shownAt||0);
+            const ageMs=Number.isFinite(shownAt)&&shownAt>0?Math.max(0,Date.now()-shownAt):Infinity;
+            // 刚弹出不足 8 秒的系统通知横幅仍在屏幕展示，延后到保护期结束再静默清除，避免半途硬拽缩回。
+            if(!options?.immediate&&ageMs<SYSTEM_NOTIFY_BANNER_GRACE_MS){
+              const t=setTimeout(()=>{try{note?.close?.();}catch(_){}},SYSTEM_NOTIFY_BANNER_GRACE_MS-ageMs);
+              t?.unref?.();
+            }else{
+              try{note?.close?.();}catch(_){}
+            }
+          }
+        }
+      }).catch(()=>{});
+    }catch(_){
+      return Promise.resolve();
+    }
+  }
+  // 跨设备已读/已确认后关闭本机对应系统通知栏通知与页面卡片。
+  function closeSystemNotificationsForTarget(scope,id,options={}){
+    return closeSystemNotificationsForTargets(scope,[id],options);
+  }
   // 系统通知互斥记录：按「范围:目标」记录最近一次系统通知成功发出的时间，供网页卡片兜底判断。
   const swSystemNotifiedAt=new Map();
   // 记录系统通知已触达，并立即关闭右上角可能刚弹出的同目标卡片，最多保留 256 条并淘汰最早键。
@@ -4638,8 +4805,26 @@
   }
   // 与后端 modules/push_hub.py 的 Web Push tag 规则保持一致，便于系统通知按同一 tag 覆盖去重。
   function buildSystemNotifyTag(scope,id,thread,finished,fallbackKey){
-    if(scope==='cloud'&&thread?.last_msg_id!=null&&finished)return 'tailai:cloud:'+id+':msg:'+thread.last_msg_id+':'+finished;
-    return fallbackKey;
+    if(scope==='cloud'&&thread?.last_msg_id!=null&&finished){
+      // 待确认提醒的后缀对齐后端最终状态，避免同一条消息因状态别名产生两条通知。
+      const status=finished==='needs_confirm'
+        ? (thread?.last_status&&['done','error','interrupted','failed'].includes(thread.last_status)?thread.last_status:'done')
+        : finished;
+      return 'tailai:cloud:'+id+':msg:'+thread.last_msg_id+':'+status;
+    }
+    // PC 与无消息编号回退路径同样使用 tailai:<scope>:<id>: 前缀，便于系统覆盖与前缀清理。
+    let token=String(fallbackKey ?? finished ?? 'done');
+    // 通知去重键为 JSON 数组时提取原始 token，避免 tag 中混入序列化括号。
+    try{
+      const parsed=JSON.parse(token);
+      if(Array.isArray(parsed)&&parsed.length>=3)token=String(parsed[2]);
+    }catch(_){}
+    if(scope==='pc'){
+      const tokenPrefix='pc:'+id+':';
+      if(token.startsWith(tokenPrefix))token=token.slice(tokenPrefix.length);
+      return 'tailai:pc:'+id+':pc:'+id+':'+token;
+    }
+    return 'tailai:'+scope+':'+id+':'+token;
   }
   // 判断本设备是否存在可用的本地 Web Push：已授权、已订阅且对应事件开关未关闭。
   function hasActiveLocalWebPush(kind,scope){
@@ -4694,8 +4879,8 @@
     document.addEventListener('visibilitychange',sync);sync();return true;
   }
   function notifyInbox(thread,finished,scope='cloud'){
+    if(!thread?.id||thread.running||(scope==='cloud' && isThreadArchived(thread.id))||!['done','needs_confirm','error','interrupted','failed'].includes(finished))return;
     const interrupted=scope==='cloud'&&isInterruptedInboxThread(thread);
-    if(!thread?.id||thread.running||(scope==='cloud' && isThreadArchived(thread.id))||(!interrupted&&!['done','needs_confirm','error','interrupted','failed'].includes(finished)))return;
     const {id}=thread, error=interrupted||['error','interrupted','failed'].includes(finished);
     const kind=error?'error':finished==='needs_confirm'||inferredInbox(thread)?.kind==='needs_confirm'?'needs_confirm':'done';
     const label={done:'任务已完成',needs_confirm:'任务已完成 · 待确认',error:'任务异常中断'}[kind];
@@ -4704,6 +4889,16 @@
     const tokens=[thread.taskRun,thread.last_msg_id,thread.last_done_at].filter(token=>token!=null);
     if(!tokens.length)tokens.push(thread.updated_at);
     const keys=tokens.map(token=>JSON.stringify([scope,id,token]));
+    // 云端已本地忽略或服务端明确已读时，只记录已弹键并撤回本机旧通知，不再补弹。
+    if(scope==='cloud'){
+      const acked=localAckMatches({...thread,thread_id:id});
+      const serverRead=thread.unread_done!==undefined&&thread.unread_done!==null&&Number(thread.unread_done)===0;
+      if(acked||serverRead){
+        keys.forEach(key=>rememberTask(notifiedInbox,key));
+        closeSystemNotificationsForTarget('cloud',id);
+        return;
+      }
+    }
     // 统一互斥去重：同一任务只要被系统通知或网页卡片任一路提醒过，就不再因双路重复事件重复提醒。
     if(keys.some(key=>notifiedInbox.has(key)||notifiedPopup.has(key)))return;
     // 同一目标刚发过系统通知时直接标记已提醒，不再补弹网页卡片。
@@ -4725,8 +4920,10 @@
       // 原生壳通知优先级最高，成功即记录并直接返回，确保不再弹网页卡片。
       if(typeof sendNativeShellNotify==='function'&&sendNativeShellNotify({title:heading,body:options.body,scope,id})){
         keys.forEach(key=>rememberTask(notifiedInbox,key));
-        return;
+        return true;
       }
+      // 本机 Web Push 已覆盖时，必须在网页 Notification 之前短路，避免网页与 Service Worker 双弹。
+      if(hasActiveLocalWebPush(kind,scope)){keys.forEach(key=>rememberTask(notifiedInbox,key));return;}
       if(typeof Notification!=='undefined'&&Notification.permission==='granted'){
         keys.forEach(key=>rememberTask(notifiedInbox,key));
         try{
@@ -4736,7 +4933,7 @@
         }catch{
           // 构造器被系统拒绝时改走 Service Worker；仍失败则撤销记录并回退网页卡片。
           const ready=typeof navigator!=='undefined'&&navigator.serviceWorker?.ready;
-          const fallbackToCard=()=>{keys.forEach(key=>notifiedInbox.delete(key));showFallbackCard();};
+          const fallbackToCard=()=>{keys.forEach(key=>notifiedInbox.delete(key));persistNotifiedInbox();showFallbackCard();};
           if(ready&&typeof ready.then==='function'){
             ready.then(reg=>{if(typeof reg?.showNotification!=='function')throw Error('no showNotification');return reg.showNotification(heading,options);}).catch(fallbackToCard);
             return;

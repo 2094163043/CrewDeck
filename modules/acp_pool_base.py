@@ -123,6 +123,17 @@ def config_entries(state):
             if isinstance(item, dict) and isinstance(item.get('id'), str) and item['id']}
 
 
+def activity_snapshot(acc):
+    """捕获回合内容活动快照，用于识别无任何输出的空 end_turn。"""
+    return (
+        getattr(acc, 'content', '') or '',
+        getattr(acc, 'thinking', '') or '',
+        len(getattr(acc, 'tool_events', ()) or ()),
+        len(getattr(acc, 'plan_entries', ()) or ()),
+        len(getattr(acc, '_archived_parts', ()) or ()),
+    )
+
+
 def option_values(option):
     values = []
     for item in option.get('options') or ():
@@ -320,6 +331,8 @@ class AcpPoolAdapter:
     plan_mode_id = 'plan'
     auto_mode_id = 'default'
     include_cache_write_tokens = False
+    # 默认不拒绝空回合，仅 WorkBuddy 等需要防止坏连接回池的适配器显式开启。
+    reject_empty_borrowed_turn = False
     effort_aliases = {}
 
     def __init__(self, pool, connection_cls, runner_cls):
@@ -446,6 +459,11 @@ class AcpPoolAdapter:
                            include_cache_write=self.include_cache_write_tokens):
                 progress()
 
+        async def on_steer_handoff(runner, item, old_key, new_key, prompt_result):
+            # WorkBuddy 一旦发生 steer 移交，后台 IdleQueueDrain 可能继续占用旧连接。
+            if self.reject_empty_borrowed_turn:
+                runner.conn._steer_used = True
+
         return AcpTurnHooks(
             on_initialize_result=initialize_result,
             apply_session_config=apply_session_config,
@@ -454,6 +472,7 @@ class AcpPoolAdapter:
             handle_session_update=handle_session_update,
             on_available_commands=on_available_commands,
             on_usage_update=on_usage_update,
+            on_steer_handoff=on_steer_handoff,
         )
 
     def configure_connection(self, conn, env, workspace):
@@ -508,7 +527,24 @@ class AcpPoolAdapter:
                 raise self.handshake_error(_error_text(exc)) from exc
             acc.session_id = runner.session_id or ''
             progress()
-            return await runner.run_turn(prompt, attachments, stop_event=stop_event, control=control)
+            conn._steer_used = False
+            before = activity_snapshot(acc)
+            rc, error = await runner.run_turn(
+                prompt, attachments, stop_event=stop_event, control=control)
+            if self.reject_empty_borrowed_turn:
+                if getattr(conn, '_steer_used', False):
+                    # 本轮发生过 steer 尝试或移交：直接销毁连接，不重试也不回池。
+                    conn.reusable = False
+                    return rc, error
+                stopped = bool(stop_event is not None and stop_event.is_set())
+                empty = (rc == 0 and not stopped and activity_snapshot(acc) == before
+                         and getattr(runner, '_failure', None) is None)
+                if empty:
+                    conn.reusable = False
+                    if borrowed:
+                        # 复用连接返回空回合：抛协议错误让 _run_pooled 换新连接重试一次。
+                        raise ProtocolError('复用连接返回空回合，已销毁并换新连接重试')
+            return rc, error
 
         return await _run_pooled(
             pool=self.pool, key=key, open_connection=open_connection, run=run_turn, acc=acc,

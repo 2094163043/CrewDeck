@@ -297,6 +297,10 @@ def test_legacy_all_bucket_model_429_read_path_normalizes_when_reconcile_stubbed
 def test_workbuddy_credits_bucket_does_not_override_all_and_model_buckets(db, monkeypatch):
     """积分耗尽独立桶与 all/模型桶并存，仅阻断付费模型且不作为 429 冷却透出。"""
     now = time.time()
+    monkeypatch.setattr(
+        af, 'is_zero_rate_model',
+        lambda _db, _eng, _aid, model: model == 'free-model',
+    )
     db.set_setting(af.EXHAUSTED_SETTING_KEY, {
         f'workbuddy_intl:{A1}:all': {
             'engine': 'workbuddy_intl', 'account_id': A1, 'model': '',
@@ -312,7 +316,7 @@ def test_workbuddy_credits_bucket_does_not_override_all_and_model_buckets(db, mo
         },
     })
     entry = af.mark_account_exhausted(
-        db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash',
+        db, 'workbuddy_intl', A1, 'paid-model',
         reason='积分已用尽', reset_at=now + 1800, now=now + 10,
     )
     assert entry['bucket'] == '__credits__'
@@ -320,13 +324,9 @@ def test_workbuddy_credits_bucket_does_not_override_all_and_model_buckets(db, mo
     persisted = db.get_setting(af.EXHAUSTED_SETTING_KEY) or {}
     assert persisted[f'workbuddy_intl:{A1}:all']['until'] == pytest.approx(now + 7200)
     assert persisted[f'workbuddy_intl:{A1}:glm-5.3-flash']['until'] == pytest.approx(now + 6000)
-    monkeypatch.setattr(
-        af, 'is_zero_rate_model',
-        lambda _db, _eng, _aid, model: model == 'free-model',
-    )
     # 单独账号验证积分耗尽对免费/付费模型的不同处理。
     af.mark_account_exhausted(
-        db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash',
+        db, 'workbuddy_intl', A2, 'paid-model',
         reason='积分已用尽', reset_at=now + 1800, now=now,
     )
     assert af.get_account_cooldown(db, 'workbuddy_intl', A2, 'paid-model', now=now + 1) is not None
@@ -352,3 +352,122 @@ def test_same_bucket_until_monotonic_and_kind_not_downgraded(db, monkeypatch):
     )
     assert default_cd['until'] == pytest.approx(now + 3600)
     assert default_cd['kind'] == 'exhausted'
+
+
+def test_workbuddy_zero_rate_model_credits_exhausted_becomes_model_429_until_cn_0015(db, monkeypatch):
+    """0x 限免模型触发 429 Credits exhausted 时按单模型 429 透出、阻断选号并冷却至东八区次日 00:15。"""
+    import datetime as dt
+
+    tz8 = dt.timezone(dt.timedelta(hours=8))
+    # 模拟 2026-12-21 23:55:28 UTC+8 触发 0x 模型积分耗尽报错。
+    now_ts = dt.datetime(2026, 12, 21, 23, 55, 28, tzinfo=tz8).timestamp()
+    expected_until = dt.datetime(2026, 12, 22, 0, 15, 0, tzinfo=tz8).timestamp()
+
+    monkeypatch.setattr(af.time, 'time', lambda: now_ts + 5)
+    monkeypatch.setattr(
+        af, 'is_zero_rate_model',
+        lambda _db, _eng, _aid, model: model in ('deepseek-v4.1-flash', 'hy4flash-free'),
+    )
+    af.record_credit_quota_snapshot(db, 'workbuddy_intl', A1, {
+        'logged_in': True, 'display_mode': 'credits',
+        'credits_remaining': 0.0, 'credits_capacity': 550.0, 'site': 'International',
+    }, now=now_ts - 10)
+
+    entry = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash',
+        now=now_ts,
+        reason='Quota exceeded: 429 Credits exhausted. Please visit https://www.codebuddy.ai/profile/usage',
+    )
+    assert entry['bucket'] == 'deepseek-v4.1-flash'
+    assert entry['scope'] == 'model'
+    assert entry['credits_blocked'] is True
+    assert entry['until'] == pytest.approx(expected_until)
+
+    # 用量面板冷却汇总应透出单模型 429（partial_rate_limited=True），而非隐藏。
+    rows = af.list_active_cooldowns(db, engine='workbuddy_intl', account_id=A1)
+    assert len(rows) == 1
+    assert rows[0]['scope'] == 'model'
+    assert rows[0]['bucket'] == 'deepseek-v4.1-flash'
+    assert rows[0]['is_429'] is True
+    assert rows[0]['until_cn'] == '2026-12-22 00:15:00'
+    summary = af.summarize_account_cooldowns(rows, 'workbuddy_intl')
+    assert summary == {
+        'account_rate_limited': False,
+        'partial_rate_limited': True,
+        'cooldown_scope': 'model',
+        'cooldown_models': ['deepseek-v4.1-flash'],
+    }
+
+    # 该 0x 模型选号评估立即变为 exhausted，不再死循环命中；同账号其他未报错 0x 模型仍可用。
+    verdict = af.evaluate_account_quota(
+        db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash', now=now_ts + 5,
+    )
+    assert verdict['status'] == 'exhausted'
+    other_free = af.evaluate_account_quota(
+        db, 'workbuddy_intl', A1, 'hy4flash-free', now=now_ts + 5,
+    )
+    assert other_free['status'] == 'available'
+
+    # 付费模型触发 Credits exhausted 保持原有 scope=credits（不在面板标 429）。
+    paid_entry = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A2, 'deepseek-v4.1-flash-sg',
+        now=now_ts,
+        reason='Quota exceeded: 429 Credits exhausted.',
+    )
+    assert paid_entry['bucket'] == '__credits__'
+    assert paid_entry['scope'] == 'credits'
+    assert af.list_active_cooldowns(db, engine='workbuddy_intl', account_id=A2) == []
+
+
+def test_workbuddy_zero_rate_credits_cooldown_auto_clears_when_credits_recover(db, monkeypatch):
+    """期间积分恢复 > 0 时，自动解除 0x 模型的 Credits exhausted 冷却，但保留真实频率限制冷却。"""
+    import datetime as dt
+
+    tz8 = dt.timezone(dt.timedelta(hours=8))
+    now_ts = dt.datetime(2026, 12, 22, 0, 20, 0, tzinfo=tz8).timestamp()
+    expected_next_day = dt.datetime(2026, 12, 23, 0, 15, 0, tzinfo=tz8).timestamp()
+
+    current_clock = [now_ts + 1]
+    monkeypatch.setattr(af.time, 'time', lambda: current_clock[0])
+    monkeypatch.setattr(
+        af, 'is_zero_rate_model',
+        lambda _db, _eng, _aid, model: model in ('deepseek-v4.1-flash', 'glm-5.3-flash'),
+    )
+
+    # 1) deepseek-v4.1-flash 触发 Credits exhausted（冷却至次日 00:15），glm-5.3-flash 触发真实频率限制 429。
+    c_entry = af.mark_account_exhausted(
+        db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash',
+        now=now_ts, reason='429 Credits exhausted.',
+    )
+    assert c_entry['until'] == pytest.approx(expected_next_day)
+    af.mark_account_exhausted(
+        db, 'workbuddy_intl', A1, 'glm-5.3-flash',
+        now=now_ts, reset_at=now_ts + 7200,
+        reason="429 usage exceeds frequency limit, your usage will reset at 2026-12-22 02:20:00 UTC+8",
+    )
+    assert len(af.list_active_cooldowns(db, engine='workbuddy_intl', account_id=A1)) == 2
+
+    # 2) 实时卡片传入 credits_remaining > 0（尚未落库）时，evaluate_account_quota 即时放行积分受限模型。
+    live_verdict = af.evaluate_account_quota(
+        db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash',
+        card={'logged_in': True, 'display_mode': 'credits', 'credits_remaining': 50.0, 'observed_at': now_ts + 30},
+        now=now_ts + 30,
+    )
+    assert live_verdict['status'] == 'available'
+
+    # 3) 快照落库记录积分回血 > 0 后，deepseek-v4.1-flash 冷却自动提前清除，glm-5.3-flash 真实频控仍保留。
+    current_clock[0] = now_ts + 60
+    af.record_credit_quota_snapshot(db, 'workbuddy_intl', A1, {
+        'logged_in': True, 'display_mode': 'credits',
+        'credits_remaining': 50.0, 'credits_capacity': 550.0, 'site': 'International',
+    }, now=now_ts + 60)
+
+    rows = af.list_active_cooldowns(db, engine='workbuddy_intl', account_id=A1)
+    assert [r['bucket'] for r in rows] == ['glm-5.3-flash']
+    assert af.get_account_cooldown(db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash', now=now_ts + 61) is None
+    assert af.evaluate_account_quota(
+        db, 'workbuddy_intl', A1, 'deepseek-v4.1-flash', now=now_ts + 61,
+    )['status'] == 'available'
+    assert af.evaluate_account_quota(
+        db, 'workbuddy_intl', A1, 'glm-5.3-flash', now=now_ts + 61,
+    )['status'] == 'exhausted'

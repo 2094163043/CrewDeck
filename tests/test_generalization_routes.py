@@ -31,9 +31,9 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(gb, 'HOME_DIR', home)
     monkeypatch.setattr(gb, 'DATA_DIR', tmp_path)
     monkeypatch.delenv('TAILAI_ENGINE_ACCOUNTS', raising=False)
-    for key in ('HUB_PANEL_URL', 'HUB_PANEL_HOST', 'HUB_MAGPIE_URL', 'HUB_SUB2API_LOCAL_URL',
-                'HUB_SUB2API_PUBLIC_URL', 'HUB_SUB2API_ADMIN_USER', 'HUB_LOCAL_GATEWAYS',
-                'HUB_EXITS_JSON', 'HUB_UPSTREAM_PROXY'):
+    for key in ('HUB_PANEL_URL', 'HUB_PANEL_HOST', 'HUB_MAGPIE_URL', 'HUB_MAGPIE_PUBLIC_URL',
+                'HUB_SUB2API_LOCAL_URL', 'HUB_SUB2API_PUBLIC_URL', 'HUB_SUB2API_ADMIN_USER',
+                'HUB_LOCAL_GATEWAYS', 'HUB_EXITS_JSON', 'HUB_UPSTREAM_PROXY'):
         monkeypatch.delenv(key, raising=False)
     # 隔离进程级受信任本机网关登记，避免测试之间互相污染。
     monkeypatch.setattr(cp, '_trusted_local_gateway_netlocs', (), raising=False)
@@ -73,7 +73,25 @@ def test_bootstrap_exposes_generalization_fields(client):
     assert data['model_metadata_overrides'] == {} and data['custom_exits'] == {}
     assert data['local_gateways'] == [] and isinstance(data['local_title_models'], list)
     assert data['gateway_plugin_config']['panel_url']
+    assert data['gateway_plugin_config']['magpie_public_url'] == gb.MAGPIE_PUBLIC
     assert data['admin_panel_url'] == data['workbench_customization']['admin_panel_url']
+
+
+def test_magpie_public_url_route_config_and_validation(client, hub):
+    """网关配置接口暴露 Magpie 公网地址，并拒绝内网/回环地址。"""
+    config = client.get('/api/settings/local-gateways').json()['gateway_plugin_config']
+    assert config['magpie_public_url'] == gb.MAGPIE_PUBLIC == 'https://magpie.example.com/v1'
+    res = client.post('/api/settings/local-gateways', json=dict(
+        gateway_plugin_config=dict(magpie_public_url='https://magpie.example.com/v1')))
+    assert res.status_code == 200
+    assert res.json()['gateway_plugin_config']['magpie_public_url'] == 'https://magpie.example.com/v1'
+    assert gb.get_gateway_plugin_config(hub.db)['magpie_public_url'] == 'https://magpie.example.com/v1'
+    for url in ('http://127.0.0.1:3430/v1', 'https://localhost:3430/v1', 'https://10.0.0.1/v1',
+                'https://192.168.1.2/v1', 'https://[::1]:3430/v1', 'https://magpie.local/v1'):
+        res = client.post('/api/settings/local-gateways', json=dict(
+            gateway_plugin_config=dict(magpie_public_url=url)))
+        assert res.status_code == 400
+    assert gb.get_gateway_plugin_config(hub.db)['magpie_public_url'] == 'https://magpie.example.com/v1'
 
 
 def test_custom_provider_remote_quota_and_model_metadata(client, monkeypatch):

@@ -34,8 +34,13 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, 'HOME_DIR', home)
     monkeypatch.setattr(harness, 'HOME_DIR', home)
     monkeypatch.delenv('TAILAI_ENGINE_ACCOUNTS', raising=False)
-    for key in ('HUB_PANEL_URL', 'HUB_PANEL_HOST', 'HUB_MAGPIE_URL', 'HUB_SUB2API_LOCAL_URL',
-                'HUB_SUB2API_PUBLIC_URL', 'HUB_SUB2API_ADMIN_USER', 'HUB_LOCAL_GATEWAYS'):
+    # 隔离宿主注入的访问模式，避免部分接口用例被强制登录拦截。
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
+    monkeypatch.delenv('HUB_AUTH_PASSWORD', raising=False)
+    monkeypatch.delenv('HUB_AUTH_PASSWORD_HASH', raising=False)
+    for key in ('HUB_PANEL_URL', 'HUB_PANEL_HOST', 'HUB_MAGPIE_URL', 'HUB_MAGPIE_PUBLIC_URL',
+                'HUB_SUB2API_LOCAL_URL', 'HUB_SUB2API_PUBLIC_URL', 'HUB_SUB2API_ADMIN_USER',
+                'HUB_LOCAL_GATEWAYS'):
         monkeypatch.delenv(key, raising=False)
     # 隔离 custom_providers 的进程级受信任本机网关登记，避免测试间互相污染。
     monkeypatch.setattr(cp, '_trusted_local_gateway_netlocs', (), raising=False)
@@ -93,7 +98,8 @@ def test_rebind_cli_same_engine_updates_in_place_and_activates(hub):
 def upstream(hub, monkeypatch):
     state = SimpleNamespace(key=uuid.uuid4().hex, cookie=uuid.uuid4().hex, calls=[], clients=[],
                             magpie_down=False, sub_down=False, denied=False, models=['model-one'],
-                            local_ports=set(), local_models=['local-model'], local_status=0)
+                            local_ports=set(), local_models=['local-model'], local_status=0,
+                            magpie_state=None)
     session = hub.root / 'gateway-panel-session'
     session.write_text('session=' + state.cookie)
     session.chmod(0o600)
@@ -114,13 +120,19 @@ def upstream(hub, monkeypatch):
                 assert 'origin' not in req.headers
                 if state.magpie_down:
                     raise httpx.ReadTimeout('模拟上游故障')
-                data = {
-                    'caller-keys': {'keys': [dict(id='kid', name='测试调用方', masked='sk-magpie-key-…5c3c1b',
-                                                   off=state.denied, lan=True, quotas=True, secret=state.key)]},
-                    'caller-keys/models': {'models': ['model-one']}, 'groups': {'groups': []},
-                    'usage': dict(calls=9, errors=1, input=11, output=5, cache_read=2, cache_write=3,
-                                  reasoning=4, cost=.25),
-                }[path.removeprefix('/magpie-panel/api/')]
+                suffix = path.removeprefix('/magpie-panel/api/')
+                if suffix == 'state':
+                    if state.magpie_state is None:
+                        return httpx.Response(404)
+                    data = state.magpie_state
+                else:
+                    data = {
+                        'caller-keys': {'keys': [dict(id='kid', name='测试调用方', masked='sk-magpie-key-…5c3c1b',
+                                                       off=state.denied, lan=True, quotas=True, secret=state.key)]},
+                        'caller-keys/models': {'models': ['model-one']}, 'groups': {'groups': []},
+                        'usage': dict(calls=9, errors=1, input=11, output=5, cache_read=2, cache_write=3,
+                                      reasoning=4, cost=.25),
+                    }[suffix]
             else:
                 if state.sub_down:
                     return httpx.Response(503, text=state.key)
@@ -146,7 +158,7 @@ def upstream(hub, monkeypatch):
             return httpx.Response(404)
         assert 'cookie' not in req.headers and 'x-sub-panel-admin-node' not in req.headers
         assert req.headers['authorization'] == 'Bearer ' + state.key
-        assert str(req.url).startswith((gb.MAGPIE + '/', gb.SUB_LOCAL + '/', gb.SUB_PUBLIC + '/'))
+        assert str(req.url).startswith((gb.MAGPIE + '/', gb.MAGPIE_PUBLIC + '/', gb.SUB_LOCAL + '/', gb.SUB_PUBLIC + '/'))
         if path == '/v1/models':
             if state.denied:
                 return httpx.Response(403, text=state.key)
@@ -233,7 +245,7 @@ def test_import_reuse_sync_and_offline_key(hub, upstream):
     body = dict(source='magpie', key_id='kid', protocol='openai-responses')
     result = public(asyncio.run(gb.import_gateway_provider(db, router, body)), upstream)
     old = result['provider']
-    assert old['gateway_meta'] == dict(key_id='kid', key_name='测试调用方', off=True)
+    assert old['gateway_meta'] == dict(key_id='kid', key_name='测试调用方', off=True, endpoint_mode='local')
     assert old['base_url'] == gb.MAGPIE and old['models'] == [] and '停用' in result['warning'] and '403' in result['warning']
     upstream.denied = False
     synced = public(asyncio.run(gb.sync_gateway_provider(db, router, old['id'])), upstream)['provider']
@@ -247,6 +259,169 @@ def test_import_reuse_sync_and_offline_key(hub, upstream):
         assert new['id'] == asyncio.run(gb.import_gateway_provider(db, router, args))['provider']['id']
     cards = public(asyncio.run(gb.usage_gateways_snapshot(db)), upstream)
     assert (cards['magpie']['imported_count'], cards['sub2api']['imported_count']) == (1, 2)
+
+
+def test_magpie_import_endpoint_modes(hub, upstream):
+    """Magpie 默认本机直连，显式公网走公网地址，两种模式同 Key 共存且同模式原地更新。"""
+    db, router = hub.db, hub.router
+    local = public(asyncio.run(gb.import_gateway_provider(db, router, dict(source='magpie', key_id='kid'))), upstream)['provider']
+    assert local['base_url'] == gb.MAGPIE
+    assert local['gateway_meta'] == dict(key_id='kid', key_name='测试调用方', off=False, endpoint_mode='local')
+    public_row = public(asyncio.run(gb.import_gateway_provider(
+        db, router, dict(source='magpie', key_id='kid', endpoint_mode='public'))), upstream)['provider']
+    assert public_row['base_url'] == gb.MAGPIE_PUBLIC and public_row['models'] == upstream.models
+    assert public_row['gateway_meta'] == dict(key_id='kid', key_name='测试调用方', off=False, endpoint_mode='public')
+    assert public_row['id'] != local['id']
+    # 同一 Key 分别导入本机与公网时两个渠道并存，不互相覆盖。
+    imported = [row for row in cp.list_custom_providers(db, include_secret=False) if row.get('source') == 'magpie']
+    assert {row['id'] for row in imported} == {local['id'], public_row['id']}
+    assert {row['base_url'] for row in imported} == {gb.MAGPIE, gb.MAGPIE_PUBLIC}
+    # 同模式重复导入复用原渠道并原地更新。
+    again_local = asyncio.run(gb.import_gateway_provider(
+        db, router, dict(source='magpie', key_id='kid', name='本机 Magpie')))['provider']
+    again_public = asyncio.run(gb.import_gateway_provider(
+        db, router, dict(source='magpie', key_id='kid', endpoint_mode='public', name='公网 Magpie')))['provider']
+    assert again_local['id'] == local['id'] and again_local['name'] == '本机 Magpie'
+    assert again_public['id'] == public_row['id'] and again_public['name'] == '公网 Magpie'
+    assert len([row for row in cp.list_custom_providers(db) if row.get('source') == 'magpie']) == 2
+    # 非法接入方式直接拒绝，不产生新渠道。
+    with pytest.raises(ValueError, match='未知的 Magpie 接入方式'):
+        asyncio.run(gb.import_gateway_provider(
+            db, router, dict(source='magpie', key_id='kid', endpoint_mode='other')))
+    assert len([row for row in cp.list_custom_providers(db) if row.get('source') == 'magpie']) == 2
+
+
+def test_magpie_state_dynamic_gateway_port_discovery_import_and_sync(hub, upstream):
+    """state 上报动态回环网关端口时，自动发现、导入、同步全链路生效并登记可信白名单。"""
+    upstream.local_ports.add(3499)
+    upstream.local_models = ['dynamic-model']
+    upstream.magpie_state = dict(
+        gateway='http://127.0.0.1:3499',
+        settings=dict(lan=True, tunnels=False, lanKey='secret-lan-key-value', webKey='secret-web-key-value'),
+    )
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    mag = data['magpie']
+    assert mag['ok'] and not mag['partial']
+    assert mag['gateway_url'] == 'http://127.0.0.1:3499/v1'
+    assert mag['local_url'] == 'http://127.0.0.1:3499/v1'
+    assert mag['lan'] is True and mag['tunnels'] is False
+    text = json.dumps(data, ensure_ascii=False)
+    assert 'secret-lan-key-value' not in text and 'secret-web-key-value' not in text
+    assert cp.is_trusted_local_gateway_url('http://127.0.0.1:3499/v1')
+
+    imported = public(asyncio.run(gb.import_gateway_provider(
+        hub.db, hub.router, dict(source='magpie', key_id='kid'))), upstream)['provider']
+    assert imported['base_url'] == 'http://127.0.0.1:3499/v1'
+    assert imported['models'] == ['dynamic-model']
+
+    # 模拟进程重启后运行时登记丢失，同步时仍应自动重新登记并拉取模型。
+    cp.set_trusted_local_gateway_urls(())
+    assert not cp.is_trusted_local_gateway_url('http://127.0.0.1:3499/v1')
+    synced = public(asyncio.run(gb.sync_gateway_provider(
+        hub.db, hub.router, imported['id'])), upstream)['provider']
+    assert synced['base_url'] == 'http://127.0.0.1:3499/v1'
+    assert synced['models'] == ['dynamic-model']
+    assert cp.is_trusted_local_gateway_url('http://127.0.0.1:3499/v1')
+
+
+def test_magpie_explicit_url_overrides_state_gateway(hub, upstream, monkeypatch):
+    """用户显式环境变量或数据库覆盖 magpie_url 时优先于 /api/state 发现的地址。"""
+    upstream.magpie_state = dict(gateway='http://127.0.0.1:3499', settings=dict(lan=True, tunnels=True))
+    monkeypatch.setenv('HUB_MAGPIE_URL', 'http://127.0.0.1:3444/v1')
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    assert data['magpie']['gateway_url'] == 'http://127.0.0.1:3499/v1'
+    assert data['magpie']['local_url'] == 'http://127.0.0.1:3444/v1'
+
+    monkeypatch.delenv('HUB_MAGPIE_URL', raising=False)
+    gb.save_gateway_plugin_config(hub.db, dict(magpie_url='http://127.0.0.1:3455/v1'))
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    assert data['magpie']['gateway_url'] == 'http://127.0.0.1:3499/v1'
+    assert data['magpie']['local_url'] == 'http://127.0.0.1:3455/v1'
+    assert data['plugin_config']['magpie_url'] == 'http://127.0.0.1:3455/v1'
+
+
+@pytest.mark.parametrize('state_payload', [
+    None,
+    dict(gateway='http://8.8.8.8:3425'),
+    dict(gateway='https://127.0.0.1:3499'),
+    dict(gateway='http://127.0.0.1:18788'),
+    dict(gateway='http://127.0.0.1:22'),
+    dict(gateway='http://localhost:3499'),
+    dict(gateway=12345),
+    ['unexpected'],
+])
+def test_magpie_state_failure_or_invalid_gateway_degrades(hub, upstream, state_payload):
+    """state 404、非法公网地址、禁用端口或格式异常时安全回退 3425 且不污染 partial。"""
+    upstream.magpie_state = state_payload
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    mag = data['magpie']
+    assert mag['ok'] and mag['partial'] is False
+    assert mag['gateway_url'] is None and mag['local_url'] == gb.MAGPIE == 'http://127.0.0.1:3425/v1'
+    assert mag['lan'] is None and mag['tunnels'] is None
+
+
+def test_magpie_state_only_exposes_share_flags_without_secrets(hub, upstream):
+    """仅提取 settings.lan 与 settings.tunnels 布尔值，绝不回传 lanKey 等敏感字段。"""
+    upstream.magpie_state = dict(
+        gateway='http://127.0.0.1:3425/v1',
+        settings=dict(lan=True, tunnels=False, lanKey='secret-lan-key-value', webKey='secret-web-key-value'),
+        lanKey='top-secret-lan-key', other='secret-other',
+    )
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    mag = data['magpie']
+    assert mag['lan'] is True and mag['tunnels'] is False
+    assert 'settings' not in mag and 'lanKey' not in mag
+    text = json.dumps(data, ensure_ascii=False)
+    for secret in ('secret-lan-key-value', 'secret-web-key-value', 'top-secret-lan-key', 'secret-other'):
+        assert secret not in text
+
+    upstream.magpie_state = dict(gateway='http://127.0.0.1:3425/v1',
+                                 settings=dict(lan='true', tunnels=1, lanKey='secret-lan-key-value'))
+    mag = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)['magpie']
+    assert mag['lan'] is None and mag['tunnels'] is None
+
+
+def test_magpie_local_403_on_web_port_gives_actionable_warning(hub, upstream, monkeypatch):
+    """本机误连 3430 管理端口触发 403 时，提示改用模型网关端口或在 Magpie 开启共享。"""
+    monkeypatch.setenv('HUB_MAGPIE_URL', 'http://127.0.0.1:3430/v1')
+    upstream.magpie_state = dict(gateway='http://127.0.0.1:3425', settings=dict(lan=True, tunnels=True))
+    upstream.local_ports.add(3430)
+    upstream.local_status = 403
+    result = public(asyncio.run(gb.import_gateway_provider(
+        hub.db, hub.router, dict(source='magpie', key_id='kid'))), upstream)
+    warning = result['warning']
+    assert '拉取模型列表失败：HTTP 403' in warning
+    assert 'Magpie Web 管理端口未开启共享' in warning
+    assert '3425' in warning
+    assert result['provider']['base_url'] == 'http://127.0.0.1:3430/v1'
+
+
+def test_magpie_local_403_when_port_differs_from_gateway_hint(hub, upstream, monkeypatch):
+    """本机目标端口与 state 发现的模型网关端口不一致且 403 时，同样给出可操作提示。"""
+    monkeypatch.setenv('HUB_MAGPIE_URL', 'http://127.0.0.1:3425/v1')
+    upstream.magpie_state = dict(gateway='http://127.0.0.1:3499', settings=dict(lan=True, tunnels=True))
+    upstream.local_ports.add(3425)
+    upstream.local_status = 403
+    result = public(asyncio.run(gb.import_gateway_provider(
+        hub.db, hub.router, dict(source='magpie', key_id='kid'))), upstream)
+    warning = result['warning']
+    assert '拉取模型列表失败：HTTP 403' in warning
+    assert 'Magpie Web 管理端口未开启共享' in warning
+    assert '调用 Key 已停用。' not in warning
+
+
+@pytest.mark.parametrize('settings', [dict(lan=False, tunnels=True), dict(lan=True, tunnels=False)])
+def test_magpie_public_403_without_share_gives_actionable_warning(hub, upstream, settings):
+    """公网入口未开启共享或隧道触发 403 时，提示在 Magpie「网络与共享」开启。"""
+    upstream.denied = True
+    upstream.magpie_state = dict(gateway='http://127.0.0.1:3425', settings=settings)
+    result = public(asyncio.run(gb.import_gateway_provider(
+        hub.db, hub.router, dict(source='magpie', key_id='kid', endpoint_mode='public'))), upstream)
+    warning = result['warning']
+    assert warning.startswith('调用 Key 已停用。')
+    assert '拉取模型列表失败：HTTP 403' in warning
+    assert '请在 Magpie「网络与共享」开启共享与隧道' in warning
+    assert result['provider']['base_url'] == gb.MAGPIE_PUBLIC
 
 
 @pytest.mark.parametrize('protocol', ['openai', 'openai-responses'])
@@ -1055,8 +1230,8 @@ def test_agy_quota_empty_cwd_does_not_invalidate_fresh_summary(hub, monkeypatch)
     assert len(work) == 1 and not work[0].exists()
 
 
-PLUGIN_ENV_KEYS = ('HUB_PANEL_URL', 'HUB_PANEL_HOST', 'HUB_MAGPIE_URL', 'HUB_SUB2API_LOCAL_URL',
-                   'HUB_SUB2API_PUBLIC_URL', 'HUB_SUB2API_ADMIN_USER')
+PLUGIN_ENV_KEYS = ('HUB_PANEL_URL', 'HUB_PANEL_HOST', 'HUB_MAGPIE_URL', 'HUB_MAGPIE_PUBLIC_URL',
+                   'HUB_SUB2API_LOCAL_URL', 'HUB_SUB2API_PUBLIC_URL', 'HUB_SUB2API_ADMIN_USER')
 
 
 def test_gateway_plugin_config_env_db_and_validation(hub, monkeypatch):
@@ -1064,35 +1239,55 @@ def test_gateway_plugin_config_env_db_and_validation(hub, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     assert gb.get_gateway_plugin_config() == dict(
         panel_url=gb.PANEL, panel_host=gb.PANEL_HOST, magpie_url=gb.MAGPIE,
+        magpie_public_url=gb.MAGPIE_PUBLIC,
         sub2api_local_url=gb.SUB_LOCAL, sub2api_public_url=gb.SUB_PUBLIC,
         sub2api_admin_user=gb.SUB2API_ADMIN_USER)
+    assert gb.MAGPIE == 'http://127.0.0.1:3425/v1'
+    assert gb.MAGPIE_PUBLIC == 'https://magpie.example.com/v1'
     monkeypatch.setenv('HUB_PANEL_URL', 'http://127.0.0.1:19999')
     monkeypatch.setenv('HUB_PANEL_HOST', 'panel.example.com')
     monkeypatch.setenv('HUB_MAGPIE_URL', 'http://127.0.0.1:3431/v1')
+    monkeypatch.setenv('HUB_MAGPIE_PUBLIC_URL', 'https://magpie.example.com/v1')
     monkeypatch.setenv('HUB_SUB2API_LOCAL_URL', 'http://127.0.0.1:18080/v1')
     monkeypatch.setenv('HUB_SUB2API_PUBLIC_URL', 'https://gateway.example.com/v1')
     monkeypatch.setenv('HUB_SUB2API_ADMIN_USER', '*')
     config = gb.get_gateway_plugin_config(hub.db)
     assert (config['panel_url'], config['panel_host'], config['magpie_url']) == (
         'http://127.0.0.1:19999', 'panel.example.com', 'http://127.0.0.1:3431/v1')
-    assert (config['sub2api_local_url'], config['sub2api_public_url'], config['sub2api_admin_user']) == (
-        'http://127.0.0.1:18080/v1', 'https://gateway.example.com/v1', '*')
+    assert (config['magpie_public_url'], config['sub2api_local_url'], config['sub2api_public_url'],
+            config['sub2api_admin_user']) == (
+        'https://magpie.example.com/v1', 'http://127.0.0.1:18080/v1',
+        'https://gateway.example.com/v1', '*')
     # 非法环境变量回退默认值，不影响其他字段。
     monkeypatch.setenv('HUB_MAGPIE_URL', 'http://localhost:3430/v1')
-    assert gb.get_gateway_plugin_config()['magpie_url'] == gb.MAGPIE
+    monkeypatch.setenv('HUB_MAGPIE_PUBLIC_URL', 'http://127.0.0.1:3430/v1')
+    fallback = gb.get_gateway_plugin_config()
+    assert fallback['magpie_url'] == gb.MAGPIE and fallback['magpie_public_url'] == gb.MAGPIE_PUBLIC
     # 空字符串是 Sub2API 通配模式，必须允许保存；数据库覆盖优先于环境变量。
     saved = gb.save_gateway_plugin_config(hub.db, dict(panel_url='http://127.0.0.1:19888',
+                                                       magpie_public_url='https://magpie.example.com/v1',
                                                        sub2api_admin_user=''))
     assert saved['panel_url'] == 'http://127.0.0.1:19888' and saved['sub2api_admin_user'] == ''
+    assert saved['magpie_public_url'] == 'https://magpie.example.com/v1'
     monkeypatch.setenv('HUB_PANEL_URL', 'http://127.0.0.1:19999')
-    assert gb.get_gateway_plugin_config(hub.db)['panel_url'] == 'http://127.0.0.1:19888'
+    monkeypatch.setenv('HUB_MAGPIE_PUBLIC_URL', 'https://other.example.com/v1')
+    overridden = gb.get_gateway_plugin_config(hub.db)
+    assert overridden['panel_url'] == 'http://127.0.0.1:19888'
+    assert overridden['magpie_public_url'] == 'https://magpie.example.com/v1'
     for body in (dict(panel_url='http://example.com:18788'), dict(panel_host='bad host'),
                  dict(magpie_url='http://127.0.0.1:3430/v1?redirect=1'),
+                 dict(magpie_public_url='http://127.0.0.1:3430/v1'),
+                 dict(magpie_public_url='https://localhost:3430/v1'),
+                 dict(magpie_public_url='https://10.0.0.1:3430/v1'),
+                 dict(magpie_public_url='https://192.168.1.2/v1'),
+                 dict(magpie_public_url='https://magpie.local/v1'),
+                 dict(magpie_public_url='https://[::1]:3430/v1'),
                  dict(sub2api_public_url='http://127.0.0.1:9999/v1'),
                  dict(sub2api_admin_user='bad user')):
         with pytest.raises(ValueError):
             gb.save_gateway_plugin_config(hub.db, body)
     assert gb.get_gateway_plugin_config(hub.db)['panel_url'] == 'http://127.0.0.1:19888'
+    assert gb.get_gateway_plugin_config(hub.db)['magpie_public_url'] == 'https://magpie.example.com/v1'
     hub.db._gateway_discovery = (0, {}, {}, [])
     gb.save_gateway_plugin_config(hub.db, dict(panel_host='panel2.example.com'))
     assert not hasattr(hub.db, '_gateway_discovery')
@@ -1239,6 +1434,7 @@ def test_discover_gateways_includes_generic_and_plugin_config(hub, upstream):
     data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
     assert {'magpie', 'sub2api', 'generic', 'imported', 'gateway_bindings', 'plugin_config'} <= set(data)
     assert data['plugin_config']['sub2api_admin_user'] == 'htw'
+    assert data['plugin_config']['magpie_public_url'] == gb.MAGPIE_PUBLIC
     assert data['generic'] == [dict(id='ollama', name='Ollama', url='http://127.0.0.1:11434/v1',
                                     protocol='openai', ok=True, models=['local-model', 'local-two'],
                                     model_count=2, error='', imported_count=0)]
@@ -1274,3 +1470,66 @@ def test_self_hosted_provider_auto_exit_resolves_direct(hub):
     external = dict(provider, base_url='https://api.example.com/v1', default_exit='')
     assert gb.resolve_exit_detail(hub.db, 'custom_external', 'auto', provider=external)['exit_id'] == 'oracle_sg'
 
+
+
+def test_gateway_configured_flags_default_false(hub, upstream):
+    """未显式配置环境变量或数据库覆盖时，两个网关 configured 均为 False。"""
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    assert data['magpie']['configured'] is False
+    assert data['sub2api']['configured'] is False
+    cards = public(asyncio.run(gb.usage_gateways_snapshot(hub.db)), upstream)
+    assert cards['magpie']['configured'] is False
+    assert cards['sub2api']['configured'] is False
+
+
+@pytest.mark.parametrize('mode', ['env', 'db_partial', 'db_save'])
+def test_gateway_configured_magpie_only(hub, upstream, monkeypatch, mode):
+    """仅显式配置 Magpie 地址时，仅 magpie 的 configured 为 True。"""
+    url = 'http://127.0.0.1:3444/v1'
+    if mode == 'env':
+        monkeypatch.setenv('HUB_MAGPIE_URL', url)
+    elif mode == 'db_partial':
+        hub.db.set_setting('gateway_config', dict(magpie_url=url))
+    else:
+        gb.save_gateway_plugin_config(hub.db, dict(magpie_url=url))
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    assert data['magpie']['configured'] is True
+    assert data['sub2api']['configured'] is False
+    cards = public(asyncio.run(gb.usage_gateways_snapshot(hub.db, force=True)), upstream)
+    assert cards['magpie']['configured'] is True
+    assert cards['sub2api']['configured'] is False
+
+
+@pytest.mark.parametrize('mode', ['env', 'db_partial', 'db_save'])
+def test_gateway_configured_panel_url_sets_both(hub, upstream, monkeypatch, mode):
+    """显式配置面板地址时，两个网关的 configured 均为 True。"""
+    url = 'http://127.0.0.1:19888'
+    if mode == 'env':
+        monkeypatch.setenv('HUB_PANEL_URL', url)
+    elif mode == 'db_partial':
+        hub.db.set_setting('gateway_config', dict(panel_url=url))
+    else:
+        gb.save_gateway_plugin_config(hub.db, dict(panel_url=url))
+    # 面板地址变更后模拟面板端口不固定，使用已命中缓存避免发起真实面板请求。
+    hub.db._gateway_discovery = (time.monotonic(), {'ok': True}, {'ok': True}, [])
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=False)), upstream)
+    assert data['magpie']['configured'] is True
+    assert data['sub2api']['configured'] is True
+    cards = public(asyncio.run(gb.usage_gateways_snapshot(hub.db)), upstream)
+    assert cards['magpie']['configured'] is True
+    assert cards['sub2api']['configured'] is True
+
+
+def test_gateway_configured_updates_on_cache_hit(hub, upstream):
+    """命中发现缓存后修改数据库 gateway_config，configured 仍实时更新。"""
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=True)), upstream)
+    assert (data['magpie']['configured'], data['sub2api']['configured']) == (False, False)
+    calls = len(upstream.calls)
+    hub.db.set_setting('gateway_config', dict(magpie_url='http://127.0.0.1:3455/v1'))
+    data = public(asyncio.run(gb.discover_gateways(hub.db, force=False)), upstream)
+    assert len(upstream.calls) == calls
+    assert (data['magpie']['configured'], data['sub2api']['configured']) == (True, False)
+    hub.db.set_setting('gateway_config', dict(panel_url='http://127.0.0.1:19888'))
+    cards = public(asyncio.run(gb.usage_gateways_snapshot(hub.db)), upstream)
+    assert len(upstream.calls) == calls
+    assert (cards['magpie']['configured'], cards['sub2api']['configured']) == (True, True)

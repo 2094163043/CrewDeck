@@ -227,6 +227,11 @@
     }
   }
 
+  // 原生壳通知共享去重表：记录最近成功发出的 (scope, id) 及时间戳，供工作事件通知避免双弹。
+  const NATIVE_SHELL_NOTIFY_DEDUPE_MS = 5000;
+  const nativeShellNotifySeen = new Map();
+  const nativeShellNotifyKey = (scope, id) => `${String(scope || 'default').slice(0, 120)}:${String(id || '').slice(0, 160)}`;
+
   // 返回 true 只表示已交由原生通知能力处理，不把 Promise 完成当成最终送达。
   function sendNativeShellNotify(message) {
     const item = message && typeof message === 'object' ? message : {};
@@ -251,10 +256,107 @@
       if (threadId) payload.threadId = threadId.slice(0, 160);
       const result = window.TailAINative.notify(payload);
       if (result && typeof result.catch === 'function') result.catch(() => {});
+      // 成功交由原生壳发出后登记共享去重时间戳，供 5 秒内同类工作事件判断是否已提醒。
+      const now = Date.now();
+      nativeShellNotifySeen.set(nativeShellNotifyKey(payload.scope, payload.id), now);
+      if (nativeShellNotifySeen.size > 128) {
+        for (const [key, at] of nativeShellNotifySeen) {
+          if (now - at >= NATIVE_SHELL_NOTIFY_DEDUPE_MS) nativeShellNotifySeen.delete(key);
+        }
+      }
       return true;
     } catch (_) {
       return false;
     }
+  }
+
+  // 判断 5 秒内是否刚通过原生壳为同一 (scope, id) 发出过通知。
+  function hasRecentNativeShellNotify(scope, id) {
+    if (!id) return false;
+    const lastAt = nativeShellNotifySeen.get(nativeShellNotifyKey(scope, id)) || 0;
+    return Boolean(lastAt && Date.now() - lastAt < NATIVE_SHELL_NOTIFY_DEDUPE_MS);
+  }
+
+  // 语义化版本比较：剥离 v 前缀与 +build，主版本逐位整数比较，正式版高于预发布版。
+  function parseClientVersion(value) {
+    let raw = String(value == null ? '' : value).trim();
+    if (!raw) return null;
+    raw = raw.replace(/^v/i, '').replace(/\+.*$/, '');
+    const dash = raw.indexOf('-');
+    const core = dash >= 0 ? raw.slice(0, dash) : raw;
+    const pre = dash >= 0 ? raw.slice(dash + 1) : '';
+    const main = core.split('.').map(part => {
+      const num = parseInt(part, 10);
+      return Number.isFinite(num) ? num : 0;
+    });
+    return { main, pre };
+  }
+
+  function compareClientVersions(vA, vB) {
+    const a = parseClientVersion(vA);
+    const b = parseClientVersion(vB);
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    const len = Math.max(a.main.length, b.main.length);
+    for (let i = 0; i < len; i++) {
+      const x = a.main[i] || 0;
+      const y = b.main[i] || 0;
+      if (x !== y) return x > y ? 1 : -1;
+    }
+    // 主版本相同：无预发布标记的正式版高于带 -beta/-rc/-alpha 等后缀的预发布版。
+    if (!a.pre && !b.pre) return 0;
+    if (!a.pre) return 1;
+    if (!b.pre) return -1;
+    const pa = a.pre.split('.');
+    const pb = b.pre.split('.');
+    const plen = Math.max(pa.length, pb.length);
+    for (let i = 0; i < plen; i++) {
+      const x = pa[i] || '';
+      const y = pb[i] || '';
+      if (x === y) continue;
+      const xn = /^\d+$/.test(x) ? Number(x) : NaN;
+      const yn = /^\d+$/.test(y) ? Number(y) : NaN;
+      if (Number.isFinite(xn) && Number.isFinite(yn)) return xn > yn ? 1 : -1;
+      return x > y ? 1 : -1;
+    }
+    return 0;
+  }
+
+  // 目标版本是否严格高于本机壳版本；任一侧版本为空时无法确认已更新，保持原有判定。
+  function isTargetVersionNewer(shell, targetVersion) {
+    const current = String(shell && shell.version || '').trim();
+    const target = String(targetVersion == null ? '' : targetVersion).trim();
+    if (!current || !target) return true;
+    return compareClientVersions(target, current) > 0;
+  }
+
+  // 本机壳版本已追平或超过目标版本时视为没有可用更新。
+  function isClientUpdateTargetStale(shell, targetVersion) {
+    const target = String(targetVersion == null ? '' : targetVersion).trim();
+    if (!target) return false;
+    return !isTargetVersionNewer(shell, target);
+  }
+
+  // 自动提醒 Toast 去重：同一会话同一服务器同一新版本号只弹一次，内存与 sessionStorage 双重记录。
+  const clientUpdateToastSeen = new Set();
+  const CLIENT_UPDATE_TOAST_SEEN_KEY = 'tailai_client_update_toast_seen_v1';
+  function claimAutoClientUpdateToast(update) {
+    const version = String(update && update.version || '').trim().replace(/^v/i, '');
+    if (!version) return true;
+    const key = `${currentServerOrigin()}:${version}`;
+    if (clientUpdateToastSeen.has(key)) return false;
+    clientUpdateToastSeen.add(key);
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const raw = sessionStorage.getItem(CLIENT_UPDATE_TOAST_SEEN_KEY);
+        const list = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(list) && list.includes(key)) return false;
+        const next = Array.isArray(list) ? list.concat(key).slice(-50) : [key];
+        sessionStorage.setItem(CLIENT_UPDATE_TOAST_SEEN_KEY, JSON.stringify(next));
+      }
+    } catch (_) {}
+    return true;
   }
 
   // 工作事件防抖去重窗口：同一会话同一类事件在短时间内的重复推送只提醒一次。
@@ -426,6 +528,10 @@
     const title = String(item.title || preset.title).trim().slice(0, 120) || preset.title;
     const body = String(item.body || preset.body).trim().slice(0, 1000) || preset.body;
     const dedupeKey = [kind, threadId, eventId || title].join(':');
+    // 识别 turn-done:pc: 前缀为 PC 作用域，其余沿用 cloud，用于与原生通知共享去重。
+    const scope = String(item.scope || '').trim() === 'pc' || /^turn-done:pc:/i.test(eventId) ? 'pc' : 'cloud';
+    // 若 5 秒内 sendNativeShellNotify 已为同一会话/事件发过原生通知，直接跳过避免桌面壳双弹。
+    if (hasRecentNativeShellNotify(scope, threadId) || hasRecentNativeShellNotify(scope, eventId)) return false;
     const now = Date.now();
     const lastAt = nativeWorkNotifySeen.get(dedupeKey) || 0;
     if (lastAt && now - lastAt < NATIVE_WORK_NOTIFY_DEBOUNCE_MS) return false;
@@ -435,7 +541,6 @@
         if (now - at >= NATIVE_WORK_NOTIFY_DEBOUNCE_MS) nativeWorkNotifySeen.delete(key);
       }
     }
-    const scope = String(item.scope || 'cloud').trim() === 'pc' ? 'pc' : 'cloud';
     const notified = sendNativeShellNotify({
       kind: preset.shellKind,
       title,
@@ -823,8 +928,24 @@
   }
 
   function currentClientUpdate() {
-    const update = clientStore().clientShellUpdate;
-    return update && update.has_update === true ? update : null;
+    const store = clientStore();
+    const update = store.clientShellUpdate;
+    if (!update || update.has_update !== true) return null;
+    // 本机版本已等于或高于目标版本时强制视为无更新，并立即清理阶段、横幅与红点。
+    if (isClientUpdateTargetStale(getNativeShell(), update.version)) {
+      update.has_update = false;
+      delete store.clientShellUpdatePhase;
+      const banner = clientQuery('#clientUpdateBanner');
+      if (banner) banner.hidden = true;
+      const button = clientQuery('#sideSettingsBtn');
+      if (button) {
+        button.classList.remove('is-update-available');
+        button.dataset.updateVersion = '';
+        button.removeAttribute('data-update-version');
+      }
+      return null;
+    }
+    return update;
   }
 
   function clientUpdatePhase() {
@@ -991,10 +1112,16 @@
     const shell = getNativeShell();
     if (!shell.active || !update || typeof update !== 'object') return;
     const latest = String(update.latest_version || update.version || '');
-    const hasUpdate = update.has_update === true || update.available === true ||
+    let hasUpdate = update.has_update === true || update.available === true ||
       (update.has_update == null && update.available == null && Boolean(latest));
+    // 本机版本已追平或超过目标版本时强制判定无更新，并清理阶段状态避免残留横幅与红点。
+    if (hasUpdate && isClientUpdateTargetStale(shell, latest)) {
+      hasUpdate = false;
+      delete clientStore().clientShellUpdatePhase;
+    }
     const store = clientStore();
     store.clientShellUpdate = { has_update: hasUpdate, force_update: update.force_update === true, ...updatePayload(shell, update) };
+    if (!hasUpdate) store.clientShellUpdate.has_update = false;
     // 服务端发布新版本后，允许旧壳兼容流程再执行一次。
     const nextVersion = String(store.clientShellUpdate.version || '').replace(/^v/i, '');
     if (nextVersion !== String(store.clientShellLegacyVersion || '').replace(/^v/i, '')) {
@@ -1003,7 +1130,7 @@
       store.clientShellAwaitingLegacyReady = false;
       store.clientShellLegacyVersion = nextVersion;
     }
-    if (!quiet && hasUpdate) {
+    if (!quiet && hasUpdate && claimAutoClientUpdateToast(store.clientShellUpdate)) {
       clientToast(latest ? `发现客户端新版本 ${latest}，可在设置中更新` : '发现客户端更新，可在设置中查看', 3200);
     }
     refreshClientAppsBody();
@@ -1101,11 +1228,19 @@
         applyClientUpdatePhase({ status: 'error', message });
         if (!quietNativeEvents()) clientToast(`检查更新失败：${message}`);
       } else if (result.status === 'ready' || result.available === true || result.has_update === true) {
-        applyNativeUpdate({ ...result, has_update: true }, quietNativeEvents());
-        if (store.clientShellAwaitingLegacyReady) {
-          store.clientShellAwaitingLegacyReady = false;
-          store.clientShellLegacyReady = true;
-          void resumeLegacyInstall();
+        const targetVersion = String(result.latest_version || result.version || '');
+        if (isClientUpdateTargetStale(getNativeShell(), targetVersion)) {
+          // 本机已更新到目标版本或更高：清除更新态与阶段，绝不弹新版本 Toast。
+          store.clientShellUpdate = { has_update: false, version: targetVersion || String(getNativeShell().version || '') };
+          store.clientShellCheckedAt = Date.now();
+          delete store.clientShellUpdatePhase;
+        } else {
+          applyNativeUpdate({ ...result, has_update: true }, quietNativeEvents());
+          if (store.clientShellAwaitingLegacyReady) {
+            store.clientShellAwaitingLegacyReady = false;
+            store.clientShellLegacyReady = true;
+            void resumeLegacyInstall();
+          }
         }
       } else if (result.available === false) {
         store.clientShellUpdate = { has_update: false, version: String(result.version || '') };
@@ -1163,7 +1298,8 @@
         store.clientShellCheckedAt = Date.now();
         store.clientShellUpdateError = '';
         if (update) {
-          const hasUpdate = update.has_update === true;
+          const targetVersion = String(update.latest_version || update.version || '');
+          const hasUpdate = update.has_update === true && !isClientUpdateTargetStale(shell, targetVersion);
           store.clientShellUpdate = { has_update: hasUpdate, manual, channel: selectedChannel,
             auto_notify: result.auto_notify !== false, ...updatePayload(shell, update) };
           if (!hasUpdate) {
@@ -1171,13 +1307,21 @@
             if (manual) clientToast('当前已是最新客户端版本');
           }
         } else if (result && result.latest_version && result.current_version &&
-          String(result.latest_version).replace(/^v/i, '') !== String(result.current_version).replace(/^v/i, '')) {
+          compareClientVersions(result.latest_version, result.current_version) > 0 &&
+          isTargetVersionNewer(shell, result.latest_version)) {
           store.clientShellUpdate = { has_update: true, manual, channel: selectedChannel, ...updatePayload(shell, result) };
-        } else if (result && (result.has_update === false || result.available === false)) {
+        } else if (result && (result.has_update === false || result.available === false ||
+          (result.latest_version && result.current_version))) {
+          // 服务端给出 latest/current 但语义版本不高于本机时同样判定已是最新，清除阶段状态。
           store.clientShellUpdate = { has_update: false, version: String(shell.version) };
           clearClientUpdatePhase();
         }
         if (store.clientShellUpdate && store.clientShellUpdate.has_update && manual) {
+          const latest = store.clientShellUpdate.version ? ` ${formatClientVersion(store.clientShellUpdate.version)}` : '';
+          clientToast(`发现客户端新版本${latest}`, 3200);
+        } else if (store.clientShellUpdate && store.clientShellUpdate.has_update && !manual &&
+          canAutoNotifyClientUpdate(store.clientShellUpdate) && claimAutoClientUpdateToast(store.clientShellUpdate)) {
+          // 自动检查发现真实新版本：同一会话同一版本只提醒一次，手动检查不受此去重影响。
           const latest = store.clientShellUpdate.version ? ` ${formatClientVersion(store.clientShellUpdate.version)}` : '';
           clientToast(`发现客户端新版本${latest}`, 3200);
         }
@@ -1212,6 +1356,17 @@
   async function prepareLegacyShellUpdate() {
     const store = clientStore();
     if (store.clientShellLegacyPreparing) return;
+    // 进入旧壳兼容流程前先校验目标版本：本机已更新则直接收口，不重复拉包。
+    const pendingTarget = String(store.clientShellUpdate && store.clientShellUpdate.version || '');
+    if (isClientUpdateTargetStale(getNativeShell(), pendingTarget)) {
+      store.clientShellAwaitingLegacyReady = false;
+      store.clientShellLegacyReady = false;
+      store.clientShellUpdate = { has_update: false, version: pendingTarget };
+      delete store.clientShellUpdatePhase;
+      refreshClientAppsBody();
+      refreshClientUpdateIndicators();
+      return;
+    }
     store.clientShellLegacyPreparing = true;
     store.clientShellAwaitingLegacyReady = true;
     setClientUpdatePhase('not-ready', '当前客户端暂不支持直接安装，正在准备更新…', { busy: true });
@@ -1221,6 +1376,17 @@
       const item = result && typeof result === 'object' ? result : {};
       if (item.status === 'error' || item.error) throw new Error(item.message || item.error || '准备更新失败');
       if (item.status === 'ready' || item.available === true || item.has_update === true) {
+        const targetVersion = String(item.latest_version || item.version || pendingTarget || '');
+        if (isClientUpdateTargetStale(getNativeShell(), targetVersion)) {
+          // 原生准备结果指向的版本不高于本机：清理更新态并退出兼容续装。
+          store.clientShellAwaitingLegacyReady = false;
+          store.clientShellLegacyReady = false;
+          store.clientShellUpdate = { has_update: false, version: targetVersion || String(getNativeShell().version || '') };
+          delete store.clientShellUpdatePhase;
+          refreshClientAppsBody();
+          refreshClientUpdateIndicators();
+          return;
+        }
         if (item.latest_version || item.version) applyNativeUpdate({ ...item, has_update: true }, true);
         store.clientShellAwaitingLegacyReady = false;
         store.clientShellLegacyReady = true;
@@ -2338,6 +2504,446 @@
       }
     });
   }
+
+  /* ==================== Hub 服务端新版本提醒（开源/自建部署） ==================== */
+  const HUB_UPDATE_PREFS_KEY = 'crewdeck_hub_update_prefs_v1';
+  const HUB_UPDATE_DEFAULT_REPO = '2094163043/CrewDeck';
+  const HUB_UPDATE_START_DELAY = 4000;
+  const HUB_UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+  const HUB_UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000;
+  const HUB_UPDATE_STATUSES = ['update_available', 'up_to_date', 'disabled', 'offline', 'rate_limited', 'not_found', 'error'];
+  const HUB_UPDATE_DEFAULT_COMMANDS = {
+    script: 'bash scripts/upgrade.sh',
+    git: 'git pull --ff-only && .venv/bin/pip install -r requirements.txt',
+    docker: 'docker compose pull && docker compose up -d'
+  };
+  const hubUpdateInternalState = { data: null, loading: false, error: '', lastCheckedAt: 0 };
+  const hubUpdateMonitor = { started: false, startedAt: 0, lastCheckAt: 0, timer: null, interval: null };
+
+  function hubUpdateFormatVersion(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return '';
+    return /^v/i.test(raw) ? raw : `v${raw}`;
+  }
+
+  // 仅允许 https://github.com/ 开头的 Release 地址，其余一律视为不安全。
+  function hubUpdateSafeReleaseUrl(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw || !/^https:\/\/github\.com\//i.test(raw)) return '';
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') return '';
+      return url.href;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function hubUpdateSafeRepo(value) {
+    const raw = String(value == null ? '' : value).trim();
+    return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw) ? raw : '';
+  }
+
+  function hubUpdateDefaultCommands(source) {
+    const input = source && typeof source === 'object' ? source : {};
+    const result = {};
+    ['script', 'git', 'docker'].forEach(key => {
+      const raw = input[key];
+      const text = typeof raw === 'string' ? raw.trim() : '';
+      result[key] = text || HUB_UPDATE_DEFAULT_COMMANDS[key];
+    });
+    return result;
+  }
+
+  // 归一化后端响应：远端文案只作为纯文本保存，URL 经过白名单校验。
+  function hubUpdateNormalize(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const enabled = source.enabled !== false;
+    const latest = String(source.latest_version == null ? '' : source.latest_version).trim();
+    const current = String(source.current_version == null ? '' : source.current_version).trim();
+    const rawStatus = String(source.status == null ? '' : source.status).trim();
+    // 后端在禁用态收到 force=1 时仍返回真实检查结果，这里保留后端 status/has_update，不按 enabled 强行改写。
+    const hasUpdate = source.has_update === true && Boolean(latest);
+    const status = HUB_UPDATE_STATUSES.includes(rawStatus)
+      ? rawStatus
+      : (hasUpdate ? 'update_available' : (enabled ? 'error' : 'disabled'));
+    const lines = Array.isArray(source.notes_lines)
+      ? source.notes_lines.map(line => String(line == null ? '' : line).trim()).filter(Boolean)
+      : String(source.notes == null ? '' : source.notes).split(/\r?\n/)
+        .map(line => line.replace(/^\s*[-•*]\s*/, '').trim()).filter(Boolean);
+    const notes = String(source.notes == null ? lines.join('\n') : source.notes);
+    const deployMode = ['git', 'docker', 'archive'].includes(String(source.deploy_mode || '').trim())
+      ? String(source.deploy_mode).trim() : 'archive';
+    const checkedAt = Number(source.checked_at);
+    return {
+      ok: source.ok !== false,
+      current_version: current,
+      latest_version: latest,
+      has_update: hasUpdate,
+      status,
+      error: String(source.error == null ? '' : source.error),
+      github_repo: hubUpdateSafeRepo(source.github_repo) || HUB_UPDATE_DEFAULT_REPO,
+      enabled,
+      deploy_mode: deployMode,
+      release_url: hubUpdateSafeReleaseUrl(source.release_url),
+      release_name: String(source.release_name == null ? '' : source.release_name),
+      published_at: String(source.published_at == null ? '' : source.published_at),
+      notes,
+      notes_lines: lines,
+      checked_at: Number.isFinite(checkedAt) && checkedAt > 0 ? checkedAt : 0,
+      cached: source.cached === true,
+      upgrade_commands: hubUpdateDefaultCommands(source.upgrade_commands)
+    };
+  }
+
+  function readHubUpdatePrefs() {
+    const prefs = { dismissedVersion: '', snoozeUntil: 0 };
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return prefs;
+      const raw = localStorage.getItem(HUB_UPDATE_PREFS_KEY);
+      if (!raw) return prefs;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        prefs.dismissedVersion = String(parsed.dismissedVersion || '').trim();
+        const until = Number(parsed.snoozeUntil);
+        prefs.snoozeUntil = Number.isFinite(until) && until > 0 ? until : 0;
+      }
+    } catch (_) {}
+    return prefs;
+  }
+
+  function writeHubUpdatePrefs(prefs) {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      localStorage.setItem(HUB_UPDATE_PREFS_KEY, JSON.stringify({
+        dismissedVersion: String(prefs && prefs.dismissedVersion || '').trim(),
+        snoozeUntil: Number(prefs && prefs.snoozeUntil) > 0 ? Number(prefs.snoozeUntil) : 0
+      }));
+    } catch (_) {}
+  }
+
+  function getHubUpdateDismissedVersion() {
+    return readHubUpdatePrefs().dismissedVersion;
+  }
+
+  function getHubUpdateSnoozeUntil() {
+    return readHubUpdatePrefs().snoozeUntil;
+  }
+
+  function setHubUpdateDismissedVersion(version) {
+    const prefs = readHubUpdatePrefs();
+    prefs.dismissedVersion = String(version || '').trim();
+    writeHubUpdatePrefs(prefs);
+  }
+
+  function dismissHubUpdateVersion(version) {
+    const target = String(version || (hubUpdateInternalState.data && hubUpdateInternalState.data.latest_version) || '').trim();
+    if (!target) return;
+    setHubUpdateDismissedVersion(target);
+    renderHubUpdateBanner();
+    if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+  }
+
+  function snoozeHubUpdate(hours) {
+    const span = Number(hours) > 0 ? Number(hours) * 60 * 60 * 1000 : HUB_UPDATE_SNOOZE_MS;
+    const prefs = readHubUpdatePrefs();
+    prefs.snoozeUntil = Date.now() + span;
+    writeHubUpdatePrefs(prefs);
+    renderHubUpdateBanner();
+    if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+  }
+
+  function clearIgnoredHubVersion() {
+    const prefs = readHubUpdatePrefs();
+    prefs.dismissedVersion = '';
+    writeHubUpdatePrefs(prefs);
+    renderHubUpdateBanner();
+    if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+  }
+
+  function getHubUpdateState() {
+    const prefs = readHubUpdatePrefs();
+    return {
+      data: hubUpdateInternalState.data,
+      loading: hubUpdateInternalState.loading,
+      error: hubUpdateInternalState.error,
+      checkedAt: hubUpdateInternalState.lastCheckedAt,
+      dismissedVersion: prefs.dismissedVersion,
+      snoozeUntil: prefs.snoozeUntil
+    };
+  }
+
+  // 展示条件：启用、确有新版、未忽略该版本、不在 24h 稍后窗口，且不叠加在客户端更新横幅上。
+  function hubUpdateShouldShowBanner(data, now) {
+    if (!data || typeof data !== 'object') return false;
+    // 仅按后端 status 判断：禁用态未强制检查时后端返回 disabled，force=1 的真实结果照常处理。
+    if (data.status === 'disabled' || data.status === 'offline') return false;
+    if (data.has_update !== true) return false;
+    const latest = String(data.latest_version || '').trim();
+    if (!latest) return false;
+    const prefs = readHubUpdatePrefs();
+    if (prefs.dismissedVersion && prefs.dismissedVersion === latest) return false;
+    const stamp = typeof now === 'number' ? now : Date.now();
+    if (Number(prefs.snoozeUntil) > stamp) return false;
+    const clientBanner = clientQuery('#clientUpdateBanner');
+    if (clientBanner && clientBanner.hidden !== true) return false;
+    return true;
+  }
+
+  function renderHubUpdateBanner() {
+    const banner = clientQuery('#hubUpdateBanner');
+    if (!banner) return false;
+    const data = hubUpdateInternalState.data;
+    const visible = hubUpdateShouldShowBanner(data);
+    if (!visible) {
+      banner.hidden = true;
+      return false;
+    }
+    const latest = hubUpdateFormatVersion(data.latest_version);
+    const current = hubUpdateFormatVersion(data.current_version) || '未知';
+    const textEl = clientQuery('#hubUpdateText');
+    if (textEl) textEl.textContent = `发现 Hub 新版本 ${latest}（当前 ${current}）`;
+    const notesEl = clientQuery('#hubUpdateNotes');
+    if (notesEl) {
+      const lines = Array.isArray(data.notes_lines) ? data.notes_lines.filter(line => String(line || '').trim()) : [];
+      const firstLine = lines[0] || String(data.notes || '').split(/\r?\n/).find(line => line.trim()) || '';
+      const summary = String(firstLine).replace(/\s+/g, ' ').trim();
+      notesEl.textContent = summary;
+      notesEl.hidden = !summary;
+      if (summary) notesEl.title = lines.length ? lines.join(' · ') : summary;
+      else if (typeof notesEl.removeAttribute === 'function') notesEl.removeAttribute('title');
+    }
+    const link = clientQuery('#hubUpdateReleaseLink');
+    if (link) {
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      const safeUrl = hubUpdateSafeReleaseUrl(data.release_url);
+      if (safeUrl) {
+        link.setAttribute('href', safeUrl);
+        link.hidden = false;
+        if (typeof link.removeAttribute === 'function') link.removeAttribute('aria-disabled');
+      } else {
+        if (typeof link.removeAttribute === 'function') link.removeAttribute('href');
+        link.hidden = true;
+        link.setAttribute('aria-disabled', 'true');
+      }
+    }
+    banner.hidden = false;
+    return true;
+  }
+
+  function openHubUpdateSettings() {
+    const focusCard = () => {
+      const card = clientQuery('#hubUpdateCard');
+      if (!card) return;
+      try {
+        if (typeof scrollChildIntoContainer === 'function') scrollChildIntoContainer(null, card, { block: 'center' });
+        else if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'center' });
+      } catch (_) {}
+      if (card.classList) {
+        card.classList.add('is-v2-search-highlight');
+        if (typeof setTimeout === 'function') {
+          setTimeout(() => { try { card.classList.remove('is-v2-search-highlight'); } catch (_) {} }, 2600);
+        }
+      }
+      try { if (typeof card.focus === 'function') card.focus({ preventScroll: true }); } catch (_) {}
+    };
+    try {
+      if (typeof openSettingsV2Sheet === 'function') {
+        openSettingsV2Sheet('security', { highlightAnchor: 'hub_update' });
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusCard);
+        else if (typeof setTimeout === 'function') setTimeout(focusCard, 80);
+      } else if (typeof openSettingsSheet === 'function') {
+        openSettingsSheet('security', { highlightAnchor: 'hub_update' });
+        if (typeof setTimeout === 'function') setTimeout(focusCard, 120);
+      }
+    } catch (_) {}
+  }
+
+  function bindHubUpdateBannerEvents() {
+    const banner = clientQuery('#hubUpdateBanner');
+    if (!banner) return;
+    if (banner.dataset && banner.dataset.hubUpdateBound === 'true') return;
+    if (banner.dataset) banner.dataset.hubUpdateBound = 'true';
+    banner.addEventListener('click', event => {
+      const target = event.target;
+      const link = target && target.closest ? target.closest('#hubUpdateReleaseLink') : null;
+      if (link && banner.contains && banner.contains(link)) {
+        const href = typeof link.getAttribute === 'function' ? link.getAttribute('href') : '';
+        if (!hubUpdateSafeReleaseUrl(href)) {
+          event.preventDefault();
+          return;
+        }
+        if (typeof link.setAttribute === 'function') {
+          link.setAttribute('target', '_blank');
+          link.setAttribute('rel', 'noopener noreferrer');
+        }
+        return;
+      }
+      const button = target && target.closest ? target.closest('button') : null;
+      if (!button || !banner.contains || !banner.contains(button)) return;
+      if (button.id === 'hubUpdateDetailsBtn') {
+        openHubUpdateSettings();
+      } else if (button.id === 'hubUpdateLaterBtn') {
+        snoozeHubUpdate(24);
+      } else if (button.id === 'hubUpdateDismissBtn') {
+        dismissHubUpdateVersion();
+      }
+    });
+    // 客户端更新横幅出现/消失时重新评估，避免顶部叠出双层横幅。
+    try {
+      if (typeof MutationObserver === 'function' && banner.dataset.hubUpdateClientWatch !== 'true') {
+        const clientBanner = clientQuery('#clientUpdateBanner');
+        if (clientBanner) {
+          banner.dataset.hubUpdateClientWatch = 'true';
+          const observer = new MutationObserver(() => renderHubUpdateBanner());
+          observer.observe(clientBanner, { attributes: true, attributeFilter: ['hidden'] });
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 静默检查 Hub 服务端版本：自动检查失败不弹任何 toast，仅手动检查给轻提示。
+  async function checkHubUpdate(force, options = {}) {
+    const manual = options && options.manual === true;
+    const useForce = force === true || manual;
+    const startedAt = Date.now();
+    hubUpdateMonitor.lastCheckAt = startedAt;
+    hubUpdateInternalState.loading = true;
+    try {
+      const raw = await clientFetch(`/api/hub/update${useForce ? '?force=1' : ''}`, { cache: 'no-store' });
+      const data = hubUpdateNormalize(raw && raw.data && typeof raw.data === 'object' ? raw.data : raw);
+      hubUpdateInternalState.data = data;
+      hubUpdateInternalState.error = '';
+      hubUpdateInternalState.loading = false;
+      hubUpdateInternalState.lastCheckedAt = startedAt;
+      if (manual) {
+        if (data.status === 'disabled') clientToast('Hub 服务端更新检查未启用');
+        else if (data.has_update && data.latest_version) clientToast(`发现 Hub 新版本 ${hubUpdateFormatVersion(data.latest_version)}`);
+        else if (data.status === 'up_to_date') clientToast('Hub 服务端已是最新版本');
+        else if (data.status === 'offline') clientToast('暂时无法连接 GitHub，请稍后重试');
+        else if (data.status === 'rate_limited') clientToast('GitHub 请求过于频繁，请稍后重试');
+        else if (data.status === 'not_found') clientToast('未找到对应 GitHub 仓库或 Release');
+        else if (data.error) clientToast(`检查更新失败：${data.error}`);
+        else clientToast('已完成 Hub 服务端版本检查');
+      }
+      renderHubUpdateBanner();
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      return data;
+    } catch (error) {
+      hubUpdateInternalState.loading = false;
+      hubUpdateInternalState.lastCheckedAt = startedAt;
+      hubUpdateInternalState.error = clientErrorMessage(error, '网络错误');
+      if (!hubUpdateInternalState.data) {
+        hubUpdateInternalState.data = hubUpdateNormalize({
+          ok: true, status: 'offline', enabled: true, has_update: false, github_repo: HUB_UPDATE_DEFAULT_REPO
+        });
+      }
+      if (manual) clientToast(`检查 Hub 更新失败：${hubUpdateInternalState.error}`);
+      renderHubUpdateBanner();
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      return hubUpdateInternalState.data;
+    }
+  }
+
+  async function saveHubUpdateConfig(patch = {}) {
+    const payload = {};
+    if (typeof patch.enabled === 'boolean') payload.enabled = patch.enabled;
+    if (patch.github_repo !== undefined && patch.github_repo !== null) {
+      payload.github_repo = String(patch.github_repo).trim();
+    }
+    try {
+      const result = await clientFetch('/api/hub/update/config', { method: 'PUT', body: JSON.stringify(payload) });
+      const current = hubUpdateInternalState.data || hubUpdateNormalize({});
+      let next = null;
+      if (result && result.config && typeof result.config === 'object') {
+        next = { ...current, ...result.config };
+        if (next.github_repo == null) next.github_repo = payload.github_repo || current.github_repo;
+      } else if (result && typeof result === 'object') {
+        next = { ...current, ...result };
+      } else if (payload.enabled !== undefined || payload.github_repo !== undefined) {
+        next = { ...current, ...payload };
+      }
+      if (next) {
+        // 保存配置后同步禁用/启用态：禁用时立即收敛为 disabled；重新启用时清掉陈旧的 disabled 状态。
+        if (next.enabled === false) {
+          next.status = 'disabled';
+          next.has_update = false;
+          next.error = '';
+        } else if (next.status === 'disabled') {
+          next.status = next.has_update === true && next.latest_version ? 'update_available' : 'up_to_date';
+        }
+        hubUpdateInternalState.data = hubUpdateNormalize(next);
+      }
+      hubUpdateInternalState.error = '';
+      clientToast('Hub 更新设置已保存');
+      renderHubUpdateBanner();
+      if (typeof refreshHubUpdateCard === 'function') refreshHubUpdateCard();
+      return hubUpdateInternalState.data;
+    } catch (error) {
+      const message = clientErrorMessage(error, '请稍后重试');
+      clientToast(`保存 Hub 更新设置失败：${message}`);
+      return null;
+    }
+  }
+
+  // 登录进入工作台后延迟 4 秒静默检查；之后每 6 小时或切回前台且间隔已满再复检。
+  function startHubUpdateMonitor() {
+    if (hubUpdateMonitor.started) return;
+    hubUpdateMonitor.started = true;
+    hubUpdateMonitor.startedAt = Date.now();
+    bindHubUpdateBannerEvents();
+    try {
+      if (typeof document !== 'undefined' && document && document.documentElement
+        && document.documentElement.dataset && !document.documentElement.dataset.hubUpdateVisibilityBound) {
+        document.documentElement.dataset.hubUpdateVisibilityBound = 'true';
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState !== 'visible') return;
+          const last = hubUpdateMonitor.lastCheckAt || hubUpdateMonitor.startedAt || 0;
+          if (Date.now() - last >= HUB_UPDATE_CHECK_INTERVAL) void checkHubUpdate(false, { manual: false });
+        });
+      }
+    } catch (_) {}
+    if (typeof setTimeout === 'function') {
+      hubUpdateMonitor.timer = setTimeout(() => {
+        hubUpdateMonitor.timer = null;
+        void checkHubUpdate(false, { manual: false });
+      }, HUB_UPDATE_START_DELAY);
+    }
+    if (typeof setInterval === 'function') {
+      hubUpdateMonitor.interval = setInterval(() => {
+        void checkHubUpdate(false, { manual: false });
+      }, HUB_UPDATE_CHECK_INTERVAL);
+    }
+  }
+
+  function mountHubUpdateExports() {
+    try {
+      if (typeof window === 'undefined' || !window) return;
+      const previous = window.__crewdeckHubUpdate && typeof window.__crewdeckHubUpdate === 'object'
+        ? window.__crewdeckHubUpdate : {};
+      window.__crewdeckHubUpdate = Object.assign(previous, {
+        getHubUpdateState,
+        checkHubUpdate,
+        renderHubUpdateBanner,
+        saveHubUpdateConfig,
+        clearIgnoredHubVersion,
+        dismissHubUpdateVersion,
+        snoozeHubUpdate,
+        hubUpdateShouldShowBanner,
+        hubUpdateSafeReleaseUrl,
+        hubUpdateNormalize,
+        hubUpdateFormatVersion,
+        startHubUpdateMonitor,
+        openHubUpdateSettings,
+        bindHubUpdateBannerEvents,
+        getHubUpdateDismissedVersion,
+        getHubUpdateSnoozeUntil
+      });
+    } catch (_) {}
+  }
+
+  mountHubUpdateExports();
 
   // 原生桌面壳标记：检测到 window.TailAINative 时在根节点标记桌面外壳身份，供四端差异化样式识别。
   function syncNativeDesktopAttrs() {

@@ -1861,6 +1861,89 @@
     }
     return {reasonCode:'push_bridge_pending',reasonText:'推送模块正在加载',deviceLabel:'当前设备',platform:'unknown'};
   }
+  // 读取或生成本机推送设备标识；localStorage 不可用时回退到进程内临时标识。
+  let pushDeviceIdFallback = '';
+  function getLocalPushDeviceId() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const stored = localStorage.getItem('tailai_push_device_id');
+        if (stored && String(stored).trim()) return String(stored).trim();
+      }
+    } catch (_) {}
+    if (!pushDeviceIdFallback) {
+      try {
+        const cryptoObj = typeof crypto !== 'undefined' ? crypto : (typeof window !== 'undefined' ? window.crypto : null);
+        const randomId = cryptoObj && typeof cryptoObj.randomUUID === 'function' ? cryptoObj.randomUUID() : '';
+        pushDeviceIdFallback = randomId || ('pushdev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
+      } catch (_) {
+        pushDeviceIdFallback = 'pushdev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+      }
+    }
+    try {
+      if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+        localStorage.setItem('tailai_push_device_id', pushDeviceIdFallback);
+      }
+    } catch (_) {}
+    return pushDeviceIdFallback;
+  }
+  // 计算推送端点 SHA-256 摘要前 16 位小写十六进制，与服务端 endpoint_hash 口径一致。
+  async function computePushEndpointHash(endpoint) {
+    const text = String(endpoint || '');
+    if (!text) return '';
+    try {
+      const cryptoObj = typeof crypto !== 'undefined' ? crypto : (typeof window !== 'undefined' ? window.crypto : null);
+      const subtle = cryptoObj && cryptoObj.subtle;
+      if (!subtle || typeof subtle.digest !== 'function' || typeof TextEncoder !== 'function') return '';
+      const digest = await subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('').slice(0, 16);
+    } catch (_) {
+      return '';
+    }
+  }
+  // 空闲预热本机推送状态：仅真实浏览器、已授权且存在 fetch 时静默执行，失败不抛错。
+  let pushStateHydratePromise = null;
+  function ensurePushStateHydrated() {
+    if (pushStateHydratePromise) return pushStateHydratePromise;
+    let eligible = false;
+    try {
+      const nav = typeof navigator !== 'undefined' ? navigator : (typeof window !== 'undefined' ? window.navigator : null);
+      const notificationCtor = typeof Notification !== 'undefined' ? Notification : (typeof window !== 'undefined' ? window.Notification : undefined);
+      const fetchFn = typeof fetch === 'function' ? fetch : (typeof window !== 'undefined' && typeof window.fetch === 'function' ? window.fetch : null);
+      eligible = typeof window !== 'undefined' && Boolean(window)
+        && Boolean(nav?.serviceWorker)
+        && notificationCtor?.permission === 'granted'
+        && typeof fetchFn === 'function';
+    } catch (_) {
+      eligible = false;
+    }
+    if (!eligible) return Promise.resolve(state.pushConfig || null);
+    pushStateHydratePromise = (async () => {
+      try {
+        let subscription = null;
+        try {
+          const nav = typeof navigator !== 'undefined' ? navigator : window.navigator;
+          const container = nav.serviceWorker;
+          let registration;
+          if (typeof container.getRegistration === 'function') registration = await container.getRegistration();
+          else if (typeof container.ready?.then === 'function') registration = await container.ready;
+          if (typeof registration?.pushManager?.getSubscription === 'function') subscription = await registration.pushManager.getSubscription();
+        } catch (_) {}
+        const endpoint = typeof subscription?.endpoint === 'string' ? subscription.endpoint : '';
+        state.localPushEndpoint = endpoint;
+        state.localPushEndpointHash = endpoint ? await computePushEndpointHash(endpoint) : '';
+        try {
+          const fetchFn = typeof fetch === 'function' ? fetch : window.fetch;
+          const resp = await fetchFn('/api/push/config', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } });
+          if (resp && resp.ok !== false) {
+            const data = await resp.json().catch(() => null);
+            if (data && typeof data === 'object' && !Array.isArray(data)) state.pushConfig = data;
+          }
+        } catch (_) {}
+      } catch (_) {}
+      return state.pushConfig || null;
+    })();
+    return pushStateHydratePromise;
+  }
   function pushLocalSubscription(config){
     const subscriptions=(Array.isArray(config.subscriptions)?config.subscriptions:[]).filter(Boolean);
     let localSubId=String(state.localPushSubId || '');
@@ -1876,6 +1959,17 @@
     if(local){
       const exact=subscriptions.find(item=>item.endpoint===local || item.endpoint_full===local);
       if(exact)return exact;
+    }
+    // 端点哈希与设备标识均为跨端精准匹配依据，优先于域名模糊兜底。
+    const localHash=String(state.localPushEndpointHash || '');
+    if(localHash){
+      const byHash=subscriptions.find(item=>String(item.endpoint_hash || '')===localHash);
+      if(byHash)return byHash;
+    }
+    const deviceId=getLocalPushDeviceId();
+    if(deviceId){
+      const byDevice=subscriptions.find(item=>String(item.device_id || '')===deviceId);
+      if(byDevice)return byDevice;
     }
     const hosts=subscriptions.filter(item=>item.endpoint_host && local.includes(item.endpoint_host));
     if(!localSubId && local && hosts.length===1)return hosts[0];
@@ -7220,3 +7314,18 @@
 
   // 概览抽屉扩展纯格式化辅助：供单测与复核直接调用
   window.TailAIOverviewExtras = { formatHostMetricsSummary, renderSubagentTreeHtml };
+
+  // 页面空闲后预热本机推送状态，避免完成通知到来时误判本机未订阅 Web Push。
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const schedulePushHydrate = () => {
+      const run = () => { try { void ensurePushStateHydrated(); } catch (_) {} };
+      try {
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 3000 });
+        else if (typeof setTimeout === 'function') setTimeout(run, 1500);
+      } catch (_) {}
+    };
+    try {
+      if (document.readyState === 'loading' && typeof document.addEventListener === 'function') document.addEventListener('DOMContentLoaded', schedulePushHydrate, { once: true });
+      else schedulePushHydrate();
+    } catch (_) {}
+  }

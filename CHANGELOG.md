@@ -2,6 +2,28 @@
 
 All notable changes to **CrewDeck** and its six native clients are documented here. Dates use UTC+8.
 
+## [v1.4.4] - 2026-12-22
+
+### Cross-device notifications & auto-refresh reliability
+
+- **跨设备通知全局已读静默与同轮合并推送 (cross-device notification read silence & single-turn dedup)**: added `/api/push/should-display`, `inbox_ack` cross-device dismissal broadcasts, `device_id`/`replace_id` subscription deduplication, and 600s push deduplication; end-of-turn runner and reminder notifications merge cleanly into a single notification with aligned tokens.
+- **任务卡片防秒缩、系统推送 8 秒保护期与 SW 前置复核 (popup retention, 8s OS banner grace & SW pre-check)**: automatic read sync preserves in-page task completion cards (`keepTaskPopups`), OS banners gain an 8-second display grace period (`SYSTEM_NOTIFY_BANNER_GRACE_MS=8000`), Service Worker moves stale offline push checks before `showNotification` to prevent flash-dismissal, and live question pushes record their initial watermark immediately to prevent 4-second duplicate reminders.
+- **客户端与网页版本去重及空闲无损刷新 (client/web update dedup & idle lossless reload)**: semantic version comparison clears stale update banners when already on the same or newer version, and `scripts/build_app_js.mjs` embeds `data-shell-key` on `index.html` for reliable Service Worker idle reload without interrupting drafts or running turns.
+
+### Hub self-update checks & local gateway tabs
+
+- **Hub 服务端新版本检测与终端一键升级 (Hub update check API & CLI upgrade script)**: added `modules/hub_updates.py` (`/api/hub/updates/*`), `VERSION`, and `scripts/upgrade.sh` with `--check`, dirty-tree guardrails, pre-upgrade backups, and zero-touch preservation of `.env`, `data/`, and `home/`.
+- **本机网关对接单栏页签与 Magpie 公网入口切换 (single-column gateway tabs & Magpie public URL toggle)**: refactored the local gateway bridge UI into clean Magpie / Sub2API / Generic tabs, added `magpie_public_url` and local/public `endpoint_mode` switching with one-click copy, and added `127.0.0.1:3425` to default local gateway allowlists.
+
+### WorkBuddy ACP stability & cooldown recovery
+
+- **WorkBuddy ACP 连接池稳定性与权限模式修复 (WorkBuddy ACP pool hygiene & permission mode)**: non-plan sessions pass `--permission-mode bypassPermissions` while keeping `plan` strictly read-only; borrowed connections returning empty turns or experiencing `steer` handoffs are discarded instead of polluting the pool.
+- **WorkBuddy 0× 限免积分耗尽冷却对齐次日回血窗口 (0× free-tier cooldown aligned to UTC+8 00:15 recovery)**: credits exhaustion without an upstream reset time now cools down to `00:15 UTC+8` next day and clears automatically once refreshed credits recover above zero.
+
+### Six clients synced to v1.4.4
+
+- **v1.4.4 client rollout**: Windows, macOS, Linux, Android (`versionCode` 1040499), iOS (build 11), and HarmonyOS (`versionCode` 1040499) manifests, native bridges, release defaults, and docs are aligned to v1.4.4.
+
 ## [v1.4.3] - 2026-12-21
 
 ### Settings Center V2 & cross-page search

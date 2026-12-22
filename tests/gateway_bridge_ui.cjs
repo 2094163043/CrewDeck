@@ -3,8 +3,20 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const read = name => fs.readFileSync(require.resolve('../static/' + name), 'utf8');
-const app = read('app.js'), index = read('index.html'), css = read('app.css');
+// 直接按构建清单从源码装配运行脚本，确保单测覆盖最新源码而不依赖尚未统一重建的 app.js。
+const app = (() => {
+  const build = fs.readFileSync(require.resolve('../scripts/build_app_js.mjs'), 'utf8');
+  const block = /const modules\s*=\s*\[([\s\S]*?)\]\.map/.exec(build);
+  if (!block) throw new Error('无法从 scripts/build_app_js.mjs 解析模块顺序');
+  const modules = [...block[1].matchAll(/'([^']+)'/g)].map(match => match[1] + '.js');
+  return "(() => {\n  'use strict';\n" + modules.map(file => read('src/' + file)).join('\n') + '\n})();\n';
+})();
+const index = read('index.html'), css = read('app.css');
 const plain = v => JSON.parse(JSON.stringify(v));
+// 远端额度折叠区与已由 88_motion_craft 增强为自定义下拉框的 gw-select 允许保留原生 select。
+const withoutAllowedSelects = html => html
+  .replace(/<details class="remote-quota-config" id="remoteQuotaDetails"[^>]*>[\s\S]*?<\/details>/g, '')
+  .replace(/<select\b[^>]*class="[^"]*\bgw-select\b[^"]*"[\s\S]*?<\/select>/g, '');
 new vm.Script(app);
 const ids = Array.from(index.matchAll(/\sid\s*=\s*["']([^"']+)["']/gi), m => m[1]);
 assert.equal(new Set(ids).size, ids.length);
@@ -13,7 +25,8 @@ assert.doesNotMatch(index, /<select\b/i);
 for (const file of ['css', 'js']) assert.match(index, new RegExp('/static/app\\.' + file + '\\?v=[0-9a-f]{10}'));
 
 const nodes = {sheetOverlay:{hidden:false}, sheetTitle:{textContent:'用量与配额'}, sheetBody:{}, independentApiSection:{open:false}};
-const ctx = {navigator: {}, window: {}, setTimeout() { return 0; }, clearTimeout() {}, document: {readyState: 'loading', documentElement: {getAttribute() { return null; }}, addEventListener() {}, getElementById(id) { return nodes[id]; }}, localStorage: {getItem() { return null; }}};
+const copied = [];
+const ctx = {navigator: {clipboard: {writeText: async text => { copied.push(text); }}}, window: {isSecureContext: true}, setTimeout() { return 0; }, clearTimeout() {}, document: {readyState: 'loading', documentElement: {getAttribute() { return null; }}, addEventListener() {}, getElementById(id) { return nodes[id]; }}, localStorage: {getItem() { return null; }}};
 const calls = [], notices = [];
 const p = {id: 'custom_gw', name: '测试<&>', models: ['m1'], default_model: 'm1', source: 'magpie', has_key: true};
 const ordinary = {id: 'custom_other', name: '普通渠道', models: [], has_key: true};
@@ -39,7 +52,7 @@ ctx.notice = s => notices.push(s);
 vm.runInNewContext(app.replace('  init();', [
   'apiFetch = mockApi; showToast = notice; syncControlsUI = () => {}; replaceEngines = rows => state.engines = rows;',
   'openSheet = (title,html) => globalThis.sheet = html;',
-  'Object.assign(globalThis,{state,loadGatewayDiscover,revealIndependentApi,gatewayAction,submitGatewayForm,updateGatewayDraft,renderCustomProvidersPane,renderAccountRows,renderUsageSheetContent,setGatewayDetailOpen,redrawUsageView,loadCustomDraftFromId,resolveEffectiveExitInfo,exitDisplayName,exitDisplayShortName,defaultDirectExitId,renderExitNetworkCard,exitContent,renderCustomExitsPanel});'
+  'Object.assign(globalThis,{state,loadGatewayDiscover,revealIndependentApi,gatewayAction,submitGatewayForm,updateGatewayDraft,renderCustomProvidersPane,renderAccountRows,renderUsageSheetContent,setGatewayDetailOpen,redrawUsageView,loadCustomDraftFromId,resolveEffectiveExitInfo,exitDisplayName,exitDisplayShortName,defaultDirectExitId,renderExitNetworkCard,exitContent,renderCustomExitsPanel,renderGatewayDiscover,renderGatewayUsageCards,renderV2ModelApiContent,setGatewayDiscoverTab,copyGatewayEndpoint});'
 ].join('\n')), ctx);
 
 const input = value => ({value});
@@ -85,16 +98,118 @@ async function run() {
   assert.equal(calls.at(-1).path, '/api/gateways/discover?force=true');
   html = ctx.renderCustomProvidersPane();
   for (const label of ['本机网关对接', '一键导入 Magpie', '一键导入 Sub2API', '业务 · •••• · 已停用',
-    '分组一 · anthropic · active · 1.5×', '127.0.0.1:8080/v1', 'api.example.com/v1', '复用已有渠道', '↻ 同步', '解绑']) assert.ok(html.includes(label), label);
+    '分组一 · anthropic · 1.5×', '127.0.0.1:8080/v1', 'api.example.com/v1', '复用已有渠道', '↻ 同步', '解绑']) assert.ok(html.includes(label), label);
   assert.match(html, /name="protocol" value="anthropic" checked/);
   assert.equal((html.match(/>挂给 CLI</g) || []).length, 2);
   // XSS 防护仍覆盖整页；远端额度折叠区按新交互允许原生下拉，其余区域继续禁止 select。
   assert.doesNotMatch(html, /测试<&>/);
-  assert.doesNotMatch(html.replace(/<details class="remote-quota-config" id="remoteQuotaDetails"[^>]*>[\s\S]*?<\/details>/g, ''), /<select\b/i);
+  assert.doesNotMatch(withoutAllowedSelects(html), /<select\b/i);
 
-  const mag = form('magpie', {key_id: input('k'), protocol: input('openai-responses')});
+  // Sub2API 健康摘要：限流/过载/异常为 0 时不渲染告警与页签徽标；大于 0 时高亮并汇总数量。
+  assert.match(html, /class="gw-health-alert is-warn">限流 1</);
+  assert.match(html, /class="gw-health-alert is-warn">过载 2</);
+  assert.match(html, /class="gw-tab-badge"[^>]*>3</);
+  const savedHealth = gateways.sub2api.health;
+  gateways.sub2api.health = {normal: 0, ratelimit: 0, overload: 0, error: 0, rpm: 0};
+  const cleanDiscover = ctx.renderGatewayDiscover();
+  assert.doesNotMatch(cleanDiscover, /gw-health-alert|gw-tab-badge/);
+  gateways.sub2api.health = {normal: 0, ratelimit: 0, overload: 0, error: 1, rpm: 0};
+  const alertedDiscover = ctx.renderGatewayDiscover();
+  assert.match(alertedDiscover, /class="gw-health-alert is-err">异常 1</);
+  assert.match(alertedDiscover, /class="gw-tab-badge"[^>]*>1</);
+  gateways.sub2api.health = savedHealth;
+
+  // 页签切换只更新 aria-selected 与面板 hidden，不触发额外网络请求。
+  const makeTab = tab => ({dataset: {gwTab: tab}, attrs: {}, tabIndex: 0,
+    classList: {set: new Set(), toggle(name, on) { on ? this.set.add(name) : this.set.delete(name); }, remove(name) { this.set.delete(name); }},
+    setAttribute(name, value) { this.attrs[name] = value; }});
+  const tabButtons = {magpie: makeTab('magpie'), sub2api: makeTab('sub2api'), generic: makeTab('generic')};
+  const tabPanels = Object.fromEntries(['magpie', 'sub2api', 'generic'].map(tab => [tab, {dataset: {gwPanel: tab}, hidden: tab !== 'magpie'}]));
+  const discoverCard = {querySelector(sel) {
+    const m = /^\[data-gw-panel="([^"]+)"\]$/.exec(sel);
+    return m ? tabPanels[m[1]] || null : null;
+  }, querySelectorAll(sel) {
+    if (sel === '[data-gw-tab]') return Object.values(tabButtons);
+    if (sel === '[data-gw-panel]') return Object.values(tabPanels);
+    return [];
+  }};
+  nodes.gatewayDiscoverCard = discoverCard;
+  const callsBeforeTabs = calls.length;
+  for (const target of ['sub2api', 'generic', 'magpie']) {
+    ctx.setGatewayDiscoverTab(target);
+    for (const [key, btn] of Object.entries(tabButtons)) {
+      assert.equal(btn.attrs['aria-selected'], String(key === target), '页签 aria-selected：' + key);
+      assert.equal(btn.tabIndex, key === target ? 0 : -1);
+      assert.equal(btn.classList.set.has('is-active'), key === target);
+    }
+    for (const [key, panel] of Object.entries(tabPanels)) assert.equal(panel.hidden, key !== target, '面板 hidden：' + key);
+  }
+  assert.equal(calls.length, callsBeforeTabs);
+  delete nodes.gatewayDiscoverCard;
+
+  // Magpie 切换公网入口：预览条与复制目标更新为公网地址，复制成功后切换按钮文案。
+  const endpointUrl = {textContent: 'http://127.0.0.1:3425/v1', title: 'http://127.0.0.1:3425/v1', offsetWidth: 0,
+    classList: {set: new Set(), add(name) { this.set.add(name); }, remove(name) { this.set.delete(name); }}};
+  const copyBtn = {textContent: '复制', dataset: {gwCopyUrl: 'http://127.0.0.1:3425/v1'}, _gwCopyTimer: 0,
+    classList: {set: new Set(), add(name) { this.set.add(name); }, remove(name) { this.set.delete(name); }}};
+  const endpointBar = {dataset: {gwLocalUrl: 'http://127.0.0.1:3425/v1', gwPublicUrl: 'https://magpie.example.com/v1'},
+    querySelector(sel) { return sel === '.gw-endpoint-url' ? endpointUrl : sel === '.gw-copy-btn' ? copyBtn : null; }};
+  copyBtn.closest = sel => sel === '.gw-endpoint-bar' ? endpointBar : null;
+  const magShareHint = {hidden: true};
+  const magDraftForm = {dataset: {gwForm: 'magpie'}, elements: {endpoint_mode: input('public'), key_id: input('k'), protocol: input('openai')},
+    querySelector: sel => sel === '[data-gw-endpoint-bar]' ? endpointBar : sel === '[data-gw-public-share-hint="magpie"]' ? magShareHint : null};
+  ctx.updateGatewayDraft({form: magDraftForm, name: 'endpoint_mode'});
+  assert.equal(ctx.state.gatewayMagpieDraft.endpoint_mode, 'public');
+  assert.equal(magShareHint.hidden, false);
+  assert.equal(endpointUrl.textContent, 'https://magpie.example.com/v1');
+  assert.equal(endpointUrl.title, 'https://magpie.example.com/v1');
+  assert.equal(copyBtn.dataset.gwCopyUrl, 'https://magpie.example.com/v1');
+  assert.equal(copyBtn.textContent, '复制');
+  await ctx.copyGatewayEndpoint(copyBtn);
+  assert.deepEqual(copied, ['https://magpie.example.com/v1']);
+  assert.equal(copyBtn.textContent, '已复制 ✓');
+  assert.ok(copyBtn.classList.set.has('mc-copy-ok'));
+  assert.match(ctx.renderGatewayDiscover(), /data-gw-public-url="https:\/\/magpie\.example\.com\/v1"/);
+  magDraftForm.elements.endpoint_mode.value = 'local';
+  ctx.updateGatewayDraft({form: magDraftForm, name: 'endpoint_mode'});
+  assert.equal(magShareHint.hidden, true);
+  magDraftForm.elements.endpoint_mode.value = 'public';
+  ctx.updateGatewayDraft({form: magDraftForm, name: 'endpoint_mode'});
+
+  // Magpie 本机地址优先展示后端发现的 local_url（含动态漂移端口），缺省回落 3425。
+  const savedMagpie = ctx.state.gatewayDiscover.magpie;
+  ctx.state.gatewayDiscover = {...ctx.state.gatewayDiscover, magpie: {...savedMagpie, local_url: 'http://127.0.0.1:3499/v1'}};
+  const dynamicHtml = ctx.renderGatewayDiscover();
+  assert.match(dynamicHtml, /data-gw-local-url="http:\/\/127\.0\.0\.1:3499\/v1"/);
+  assert.match(dynamicHtml, /http:\/\/127\.0\.0\.1:3499\/v1/);
+  ctx.state.gatewayDiscover = {...ctx.state.gatewayDiscover, magpie: {...savedMagpie, local_url: ''}};
+  assert.match(ctx.renderGatewayDiscover(), /data-gw-local-url="http:\/\/127\.0\.0\.1:3425\/v1"/);
+  ctx.state.gatewayDiscover = {...ctx.state.gatewayDiscover, magpie: savedMagpie};
+
+  // Magpie 未开启共享或隧道时：公网入口显示 403 提示，本机直连隐藏；两者均开启时不渲染提示。
+  ctx.state.gatewayMagpieDraft.endpoint_mode = 'public';
+  ctx.state.gatewayDiscover = {...ctx.state.gatewayDiscover, magpie: {...savedMagpie, ok: true, lan: false, tunnels: true}};
+  const lanOffPublic = ctx.renderGatewayDiscover();
+  assert.match(lanOffPublic, /<p class="gw-notice" data-gw-public-share-hint="magpie">/);
+  assert.match(lanOffPublic, /公网地址可能返回 403/);
+  ctx.state.gatewayMagpieDraft.endpoint_mode = 'local';
+  const lanOffLocal = ctx.renderGatewayDiscover();
+  assert.match(lanOffLocal, /data-gw-public-share-hint="magpie"[^>]*hidden/);
+  ctx.state.gatewayMagpieDraft.endpoint_mode = 'public';
+  ctx.state.gatewayDiscover = {...ctx.state.gatewayDiscover, magpie: {...savedMagpie, ok: true, lan: true, tunnels: false}};
+  assert.match(ctx.renderGatewayDiscover(), /<p class="gw-notice" data-gw-public-share-hint="magpie">/);
+  ctx.state.gatewayDiscover = {...ctx.state.gatewayDiscover, magpie: {...savedMagpie, ok: true, lan: true, tunnels: true}};
+  assert.doesNotMatch(ctx.renderGatewayDiscover(), /data-gw-public-share-hint/);
+  ctx.state.gatewayDiscover = {...ctx.state.gatewayDiscover, magpie: savedMagpie};
+
+  // 设置 V2 下本机网关发现区使用 v2-group 分组卡，不再嵌套 quota-card 外框。
+  const v2Html = ctx.renderV2ModelApiContent();
+  assert.match(v2Html, /<section id="gatewayDiscoverCard" class="v2-group gw-card gw-v2-section"/);
+  assert.doesNotMatch(v2Html, /id="gatewayDiscoverCard"[^>]*quota-card/);
+
+  const mag = form('magpie', {key_id: input('k'), protocol: input('openai-responses'), endpoint_mode: input('public')});
   await ctx.submitGatewayForm(mag);
-  assert.deepEqual(plain(calls.at(-1)), {path: '/api/gateways/import', method: 'POST', body: {source: 'magpie', key_id: 'k', protocol: 'openai-responses'}});
+  assert.deepEqual(plain(calls.at(-1)), {path: '/api/gateways/import', method: 'POST', body: {source: 'magpie', key_id: 'k', protocol: 'openai-responses', endpoint_mode: 'public'}});
   assert.match(ctx.renderCustomProvidersPane(), /role="status">调用 Key 已停用/);
   const fields = {group_id: input('o'), endpoint_mode: input('public'), protocol: input('anthropic'), key_source: input('reuse'),
     reuse_provider_id: input(p.id), api_key: input('仅供模拟')};
@@ -117,7 +232,7 @@ async function run() {
   assert.match(html, /name="model" value="m1" checked/);
   assert.match(html, /name="activate" type="checkbox" checked/);
   assert.doesNotMatch(html, /<input name="model"/);
-  assert.doesNotMatch(html, /<select\b/i);
+  assert.doesNotMatch(withoutAllowedSelects(html), /<select\b/i);
   await ctx.submitGatewayForm(form('bind', {engine: input('pi'), model: input('m1'), namedItem: () => input('独立账号'), activate: {checked: true}}));
   assert.deepEqual(plain(calls.at(-1).body), {provider_id: p.id, engine: 'pi', model: 'm1', name: '独立账号', activate: true});
   assert.ok(ctx.state.engineAccounts.pi && !ctx.state.gatewayBindModal);
@@ -218,7 +333,8 @@ async function run() {
   html = ctx.renderUsageSheetContent();
   assert.match(html, /class="gw-alert">异常 1/);
   assert.match(html, /class="gw-alert">错误 2/);
-  ctx.state.usageCache.gateways = {sub2api: {partial: true}, magpie: {ok: false}};
+  // 显式配置或已导入的离线/部分可用网关仍保留告警语义。
+  ctx.state.usageCache.gateways = {sub2api: {partial: true, configured: true}, magpie: {ok: false, configured: true}};
   html = ctx.renderUsageSheetContent();
   for (const label of ['离线', '部分可用', '实时 RPM —']) assert.ok(html.includes(label), label);
   ctx.setGatewayDetailOpen(true);
@@ -233,6 +349,91 @@ async function run() {
   assert.match(html, /未登录服务/);
   ctx.state.usageTab = 'analytics';
   assert.match(ctx.renderUsageSheetContent(), /usage-ranking-card/);
+
+  // 开源默认场景：未部署或已移走的内置网关（ok=false 且未配置/未导入）自动隐藏，不再挂离线红点。
+  ctx.state.customProviders = [ordinary];
+  ctx.state.usageTab = 'quotas';
+  const offlineBuiltins = {
+    magpie: {ok: false, error: '面板请求失败或响应无效', imported_count: 0, configured: false},
+    sub2api: {ok: false, error: '面板请求失败或响应无效', imported_count: 0, configured: false},
+    generic: [],
+  };
+  ctx.state.gatewayDiscover = {...offlineBuiltins};
+  ctx.state.gatewayDiscoverTab = 'magpie';
+  const hiddenDiscover = ctx.renderGatewayDiscover();
+  assert.doesNotMatch(hiddenDiscover, /gwTabMagpie|gwTabSub2api|data-gw-panel="magpie"|data-gw-panel="sub2api"/);
+  assert.doesNotMatch(hiddenDiscover, /面板请求失败或响应无效|gw-dot is-warn|gw-status is-warn/);
+  assert.match(hiddenDiscover, /<span class="gw-status is-idle">未发现<\/span>/);
+  assert.match(hiddenDiscover, /未检测到本机网关/);
+  assert.match(hiddenDiscover, /通用本机网关配置/);
+  assert.match(hiddenDiscover, /插件配置/);
+  assert.equal(ctx.renderGatewayUsageCards(offlineBuiltins), '');
+
+  // 仅存在通用网关时只渲染并默认激活通用面板，整体状态仅按可见网关聚合为在线。
+  const genericOnly = {...offlineBuiltins, generic: [
+    {id: 'ollama', name: 'Ollama', url: 'http://127.0.0.1:11434/v1', protocol: 'openai', ok: true, model_count: 2, imported_count: 0}]};
+  ctx.state.gatewayDiscover = genericOnly;
+  ctx.state.gatewayDiscoverTab = 'magpie';
+  const genericDiscover = ctx.renderGatewayDiscover();
+  assert.equal(ctx.state.gatewayDiscoverTab, 'generic');
+  assert.match(genericDiscover, /gwTabGeneric/);
+  assert.match(genericDiscover, /class="gw-tab is-active"[^>]*id="gwTabGeneric"/);
+  assert.doesNotMatch(genericDiscover, /gwTabMagpie|gwTabSub2api|data-gw-panel="magpie"|data-gw-panel="sub2api"/);
+  assert.doesNotMatch(genericDiscover, /面板请求失败或响应无效|gw-dot is-warn|gw-status is-warn/);
+  assert.match(genericDiscover, /<span class="gw-status is-online">在线<\/span>/);
+  const genericPanelTag = /<div[^>]*data-gw-panel="generic"[^>]*>/.exec(genericDiscover)?.[0] || '';
+  assert.ok(genericPanelTag && !/\bhidden\b/.test(genericPanelTag), '通用网关面板应默认激活');
+  const genericUsage = ctx.renderGatewayUsageCards(genericOnly);
+  assert.match(genericUsage, /<h5>Ollama<\/h5>/);
+  assert.doesNotMatch(genericUsage, /<h5>Magpie<\/h5>|<h5>Sub2API<\/h5>/);
+
+  // 已导入渠道或显式配置的离线 Magpie 在设置页与用量页都保留真实离线告警。
+  const magImported = {...offlineBuiltins, magpie: {...offlineBuiltins.magpie, imported_count: 1}};
+  ctx.state.gatewayDiscover = magImported;
+  ctx.state.gatewayDiscoverTab = 'magpie';
+  const magImportedDiscover = ctx.renderGatewayDiscover();
+  assert.match(magImportedDiscover, /gwTabMagpie/);
+  assert.match(magImportedDiscover, /面板请求失败或响应无效/);
+  assert.match(magImportedDiscover, /gw-status is-warn">离线/);
+  assert.doesNotMatch(magImportedDiscover, /gwTabSub2api/);
+  assert.match(ctx.renderGatewayUsageCards(magImported), /<h5>Magpie<\/h5>[\s\S]*离线/);
+  const magConfigured = {...offlineBuiltins, magpie: {...offlineBuiltins.magpie, configured: true}};
+  ctx.state.gatewayDiscover = magConfigured;
+  ctx.state.gatewayDiscoverTab = 'magpie';
+  const magConfiguredDiscover = ctx.renderGatewayDiscover();
+  assert.match(magConfiguredDiscover, /gwTabMagpie/);
+  assert.match(magConfiguredDiscover, /gw-status is-warn">离线/);
+  assert.match(ctx.renderGatewayUsageCards(magConfigured), /<h5>Magpie<\/h5>[\s\S]*离线/);
+
+  // 页签切换找不到目标面板时回落到卡片中首个可见面板，不再硬编码 Magpie。
+  const makeFallbackCard = panelNames => {
+    const tabs = Object.fromEntries(panelNames.map(name => [name, makeTab(name)]));
+    const panels = Object.fromEntries(panelNames.map(name => [name, {dataset: {gwPanel: name}, hidden: true}]));
+    return {
+      querySelector(sel) {
+        const m = /^\[data-gw-panel="([^"]+)"\]$/.exec(sel);
+        return m ? panels[m[1]] || null : null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-gw-tab]') return Object.values(tabs);
+        if (sel === '[data-gw-panel]') return Object.values(panels);
+        return [];
+      },
+    };
+  };
+  nodes.gatewayDiscoverCard = makeFallbackCard(['generic']);
+  ctx.state.gatewayDiscoverTab = 'magpie';
+  ctx.setGatewayDiscoverTab('magpie');
+  assert.equal(ctx.state.gatewayDiscoverTab, 'generic');
+  nodes.gatewayDiscoverCard = makeFallbackCard(['sub2api', 'generic']);
+  ctx.state.gatewayDiscoverTab = 'magpie';
+  ctx.setGatewayDiscoverTab('magpie');
+  assert.equal(ctx.state.gatewayDiscoverTab, 'sub2api');
+  delete nodes.gatewayDiscoverCard;
+  ctx.state.gatewayDiscover = {...gateways};
+  ctx.state.gatewayDiscoverTab = 'magpie';
+  ctx.state.customProviders = [p, ordinary];
+
   console.log('网关发现与刷新、导入与凭据边界、同步及 CLI 挂载解绑、账号徽标、双网关配额及静态结构通过');
 }
 run().catch(err => { console.error(err); process.exitCode = 1; });
@@ -329,6 +530,17 @@ async function runExitChecks() {
   assert.match(sheet, /data-set-exit="vmrack_us"/);
   assert.match(sheet, /当前为本机直连出网/);
   assert.doesNotMatch(sheet, /智能跟随引擎/);
+  // 后端自动发现的 Magpie 动态本机端口也视为本机网关直连，避免误走出口代理。
+  const savedDiscover = ctx.state.gatewayDiscover;
+  const savedAccBinding = ctx.state.gatewayBindings.codex.acc;
+  ctx.state.gatewayDiscover = {magpie: {local_url: 'http://127.0.0.1:3499/v1'}};
+  ctx.state.gatewayBindings.codex.acc = {...savedAccBinding, source: 'magpie',
+    base_url: 'http://127.0.0.1:3499/v1', default_exit: 'home_att'};
+  const magpieDynamic = ctx.resolveEffectiveExitInfo('codex', 'auto', 'acc');
+  assert.equal(magpieDynamic.id, 'oracle_sg');
+  assert.equal(magpieDynamic.reason, '本机网关直连');
+  ctx.state.gatewayDiscover = savedDiscover;
+  ctx.state.gatewayBindings.codex.acc = savedAccBinding;
   console.log('出口解析（auto/渠道绑定/本对话指定）与设置网络线路实况卡片测试通过');
 }
 runExitChecks().catch(err => { console.error(err); process.exitCode = 1; });

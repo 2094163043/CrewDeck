@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -29,8 +30,8 @@ _EVENT_TYPES = ('done', 'needs_confirm', 'error', 'dots', 'pc_done', 'remind', '
 _LEVELS = ('timeSensitive', 'active', 'passive')
 _FORMATS = ('generic', 'ntfy', 'feishu')
 _DEFAULT_BASE = 'https://ai.example.com'
-_DEDUP_TTL = 60.0
-_DEDUP_CAPACITY = 512
+_DEDUP_TTL = 600.0
+_DEDUP_CAPACITY = 1024
 _KEYS_SETTING = 'push_vapid_keys'
 _SUBS_SETTING = 'push_subscriptions'
 _CONFIG_SETTING = 'push_config'
@@ -288,12 +289,16 @@ class PushHubManager:
             host = urlsplit(endpoint).netloc
         except Exception:
             host = '***'
-        return {'id': sub.get('id', ''), 'label': str(sub.get('label') or ''),
-                'platform': str(sub.get('platform') or ''), 'endpoint_host': host,
-                'endpoint_hash': hashlib.sha256(endpoint.encode('utf-8')).hexdigest()[:16],
-                'endpoint_masked': _mask_url(endpoint),
-                'created_at': sub.get('created_at'), 'last_ok_at': sub.get('last_ok_at'),
-                'last_error': str(sub.get('last_error') or ''), 'fail_count': int(sub.get('fail_count') or 0)}
+        masked = {'id': sub.get('id', ''), 'label': str(sub.get('label') or ''),
+                  'platform': str(sub.get('platform') or ''), 'endpoint_host': host,
+                  'endpoint_hash': hashlib.sha256(endpoint.encode('utf-8')).hexdigest()[:16],
+                  'endpoint_masked': _mask_url(endpoint),
+                  'created_at': sub.get('created_at'), 'last_ok_at': sub.get('last_ok_at'),
+                  'last_error': str(sub.get('last_error') or ''), 'fail_count': int(sub.get('fail_count') or 0)}
+        # 仅在携带设备标识时追加字段，未携带时保持既有返回键集合完全兼容。
+        if sub.get('device_id'):
+            masked['device_id'] = str(sub.get('device_id'))
+        return masked
 
     def ensure_vapid_keys(self) -> dict:
         saved = self.db.get_setting(_KEYS_SETTING)
@@ -455,7 +460,17 @@ class PushHubManager:
         _public_bytes(keys.get('p256dh'))
         if len(_unb64u(keys.get('auth'))) != 16:
             raise ValueError('订阅 auth 必须为 16 字节')
+        device_id = str(payload.get('device_id') or '').strip()[:64]
+        replace_id = str(payload.get('replace_id') or '').strip()[:64]
         subscriptions = self._subscriptions()
+        # 同设备换新订阅地址时清理旧残留，避免同一设备收到多份重复推送。
+        if device_id or replace_id:
+            subscriptions = [
+                s for s in subscriptions
+                if not (s.get('endpoint') != endpoint and (
+                    (device_id and s.get('device_id') == device_id)
+                    or (replace_id and s.get('id') == replace_id)))
+            ]
         existing = next((s for s in subscriptions if s.get('endpoint') == endpoint), None)
         label = self._text(payload.get('label') or payload.get('device_label'), '名称', 120)
         now = time.time()
@@ -465,6 +480,8 @@ class PushHubManager:
             existing['platform'] = self._text(payload.get('platform'), '平台', 80)
             existing['last_error'] = ''
             existing['fail_count'] = 0
+            if device_id:
+                existing['device_id'] = device_id
             subscription = existing
         else:
             subscription = {'id': uuid.uuid4().hex, 'endpoint': endpoint,
@@ -472,6 +489,8 @@ class PushHubManager:
                             'label': label,
                             'platform': self._text(payload.get('platform'), '平台', 80),
                             'created_at': now, 'last_ok_at': None, 'last_error': '', 'fail_count': 0}
+            if device_id:
+                subscription['device_id'] = device_id
             subscriptions.append(subscription)
         self._save_subscriptions(subscriptions)
         return {'ok': True, 'subscription': self._mask_subscription(subscription),
@@ -490,6 +509,134 @@ class PushHubManager:
         self._save_subscriptions(kept)
         return {'ok': True, 'removed': removed,
                 'subscriptions': [self._mask_subscription(s) for s in kept]}
+
+    @staticmethod
+    def _parse_message_id(message_id: Any, tag: str) -> int | None:
+        """解析消息编号：优先显式 message_id，其次从通知 tag 的 :msg:<id>: 段提取。"""
+        if message_id is not None and not isinstance(message_id, bool):
+            try:
+                text = str(message_id).strip()
+                if text:
+                    return int(text)
+            except (TypeError, ValueError):
+                pass
+        matched = re.search(r':msg:(\d+):', str(tag or ''))
+        if matched:
+            try:
+                return int(matched.group(1))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _question_viewed_state(self, target_id: str, question_id: str = '', tag: str = '') -> bool:
+        """读取提问查看水位；仅当前提问的 viewed 为真时才视为已查看。"""
+        stored = None
+        try:
+            row = self.db.get_thread_reminder(target_id)
+            if isinstance(row, dict):
+                stored = row.get('last_question_notified_key')
+        except Exception:
+            stored = None
+        if not isinstance(stored, str) or not stored:
+            return False
+        try:
+            parsed = json.loads(stored)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(parsed, dict) or not bool(parsed.get('viewed')):
+            return False
+        stored_qid = str(parsed.get('question_id') or '')
+        if question_id:
+            return not stored_qid or stored_qid == str(question_id)
+        if stored_qid and stored_qid not in str(tag or ''):
+            return False
+        return True
+
+    def should_display_notification(self, *, scope: str = 'cloud', target_id: str = '',
+                                    tag: str = '', message_id: Any = None,
+                                    event_type: str = '', status: str = '',
+                                    dedup_token: str = '', question_id: str = '',
+                                    has_pending_question: bool | None = None) -> dict:
+        """判断某条通知在当前已读/确认状态下是否仍需展示，并返回未读会话角标数。"""
+        try:
+            unread = sum(1 for t in self.db.list_threads(limit=1000000)
+                         if int(t.get('unread_done') or 0) > 0)
+        except Exception:
+            unread = 0
+        if scope != 'cloud' or not target_id:
+            return {'ok': True, 'display': True, 'reason': 'non_cloud_or_test', 'badge': unread}
+        get_thread = getattr(self.db, 'get_thread', None)
+        if not callable(get_thread):
+            return {'ok': True, 'display': True, 'reason': 'unknown_thread', 'badge': unread}
+        try:
+            thread = get_thread(target_id)
+        except Exception:
+            thread = None
+        if thread is None:
+            return {'ok': True, 'display': True, 'reason': 'unknown_thread', 'badge': unread}
+        if bool(thread.get('archived')):
+            return {'ok': True, 'display': False, 'reason': 'archived', 'badge': unread}
+        mid_int = self._parse_message_id(message_id, tag)
+        try:
+            acks = self.db.get_setting('inbox_acks') or {}
+        except Exception:
+            acks = {}
+        if isinstance(acks, dict) and target_id in acks:
+            ack = acks[target_id]
+            ack_raw = ack.get('mid') if isinstance(ack, dict) else ack
+            try:
+                ack_mid = None if isinstance(ack_raw, bool) else int(str(ack_raw).strip())
+            except (TypeError, ValueError):
+                ack_mid = None
+            if mid_int is not None and ack_mid == mid_int:
+                return {'ok': True, 'display': False, 'reason': 'acked', 'badge': unread}
+        last_msg_id = thread.get('last_msg_id')
+        if mid_int is not None and last_msg_id is not None:
+            try:
+                if int(last_msg_id) > mid_int:
+                    return {'ok': True, 'display': False, 'reason': 'superseded', 'badge': unread}
+            except (TypeError, ValueError):
+                pass
+        tag_text = str(tag or '')
+        token_text = str(dedup_token or '')
+        type_text = str(event_type or '')
+        status_text = str(status or '')
+        # 提问类通知（待回答催办、运行中实时提问）：只按 viewed 水位判断，不依赖未落库字段。
+        is_question_notice = (
+            type_text == 'question_remind'
+            or status_text == 'awaiting_input'
+            or ':remind:q:' in tag_text
+            or token_text.startswith('remind:q:')
+            # 实时提问推送使用 question:<id> 令牌，仅凭 tag 查询时也需识别为提问类。
+            or ':question:' in tag_text
+            or token_text.startswith('question:'))
+        if is_question_notice:
+            if self._question_viewed_state(target_id, str(question_id or ''), tag_text):
+                return {'ok': True, 'display': False, 'reason': 'already_read', 'badge': unread}
+            if has_pending_question is False:
+                return {'ok': True, 'display': False, 'reason': 'already_read', 'badge': unread}
+            return {'ok': True, 'display': True, 'reason': 'unread', 'badge': unread}
+        # 运行中长任务提醒与轮末完成通知不同，不能因 unread_done=0 被当作已读跳过。
+        is_running_remind = (
+            status_text == 'running'
+            or token_text.startswith('remind:long:')
+            or ':remind:long:' in tag_text
+            or bool(thread.get('running')))
+        if is_running_remind:
+            return {'ok': True, 'display': True, 'reason': 'unread', 'badge': unread}
+        try:
+            unread_done = int(thread.get('unread_done') or 0)
+        except (TypeError, ValueError):
+            unread_done = 0
+        if unread_done == 0:
+            try:
+                manual = self.db.get_setting('inbox_manual_confirms') or {}
+            except Exception:
+                manual = {}
+            manual_pending = isinstance(manual, dict) and target_id in manual
+            if not manual_pending:
+                return {'ok': True, 'display': False, 'reason': 'already_read', 'badge': unread}
+        return {'ok': True, 'display': True, 'reason': 'unread', 'badge': unread}
 
     def _has_channel(self, config: dict) -> bool:
         return bool((config['web_push_enabled'] and self._subscriptions()) or
@@ -621,19 +768,40 @@ class PushHubManager:
 
     async def _deliver_web_push(self, event: dict, config: dict, subscriptions: list[dict] | None = None) -> list[dict]:
         subscriptions = self._subscriptions() if subscriptions is None else subscriptions
-        keys = self.ensure_vapid_keys()
-        stored_keys = self.db.get_setting(_KEYS_SETTING)
-        results = []
         try:
             unread = sum(1 for t in self.db.list_threads(limit=1000000) if int(t.get('unread_done') or 0) > 0)
         except Exception:
             unread = 0
         tag = f"tailai:{event['scope']}:{event['target_id']}:{event['dedup_token']}"
+        # 测试推送保持既有 payload 结构；真实业务推送先校验是否已被其他设备读掉或确认。
+        is_test_push = event.get('event_type') == 'test' or not event.get('target_id')
+        if (not is_test_push and event.get('scope') == 'cloud'
+                and event.get('event_type') in ('done', 'needs_confirm', 'error', 'remind', 'question_remind')):
+            check = self.should_display_notification(
+                scope='cloud', target_id=str(event.get('target_id') or ''),
+                tag=tag, message_id=event.get('message_id'),
+                event_type=str(event.get('event_type') or ''),
+                status=str(event.get('status') or ''),
+                dedup_token=str(event.get('dedup_token') or ''),
+                question_id=str(event.get('question_id') or ''))
+            if not check.get('display'):
+                return []
+        keys = self.ensure_vapid_keys()
+        stored_keys = self.db.get_setting(_KEYS_SETTING)
+        results = []
+        data = {'scope': event['scope'], 'id': event['target_id'],
+                'url': ('/#thread=' + event['target_id']
+                        if event['scope'] == 'cloud' and event['target_id'] else '/')}
+        if not is_test_push:
+            data['tag'] = tag
+            if event.get('message_id') is not None:
+                data['mid'] = event['message_id']
         payload = {'title': event['title'], 'body': event['body'], 'tag': tag,
                    'icon': '/static/apple-touch-icon.png', 'badge': unread,
-                   'data': {'scope': event['scope'], 'id': event['target_id'],
-                            'url': ('/#thread=' + event['target_id']
-                                    if event['scope'] == 'cloud' and event['target_id'] else '/')}}
+                   'data': data}
+        if not is_test_push:
+            # 真实业务推送携带发送时刻，供前端区分实时新鲜推送与离线积压旧推送。
+            payload['sent_at'] = time.time()
         body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         for sub in subscriptions:
             result = {'channel': 'web_push', 'subscription_id': sub['id'], 'ok': False}

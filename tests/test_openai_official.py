@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from modules import custom_providers as cp
@@ -9,6 +10,14 @@ from modules.cli_runners import StreamTurnAccumulator, ThreadRunManager
 from modules.db import HubDatabase
 from modules.exit_proxy import LocalExitProxyRouter
 from modules.http_routes import build_api_app
+
+
+@pytest.fixture(autouse=True)
+def _isolate_auth_env(monkeypatch):
+    # 隔离宿主访问模式与密码环境变量，避免接口测试被强制登录拦截。
+    monkeypatch.setenv('HUB_ACCESS_MODE', 'private')
+    monkeypatch.delenv('HUB_AUTH_PASSWORD', raising=False)
+    monkeypatch.delenv('HUB_AUTH_PASSWORD_HASH', raising=False)
 
 
 def test_official_channel(tmp_path, monkeypatch):
@@ -288,9 +297,10 @@ def test_trusted_local_gateway_dynamic_extension(monkeypatch):
     monkeypatch.delenv('HUB_LOCAL_GATEWAYS', raising=False)
     cp.set_trusted_local_gateway_urls(())
     try:
-        assert cp.get_trusted_local_gateway_netlocs() == ('127.0.0.1:3430', '127.0.0.1:8080')
-        assert cp.is_trusted_local_gateway_url('http://127.0.0.1:3430') and cp.is_trusted_local_gateway_url(
-            'http://127.0.0.1:8080/v1')
+        assert cp.get_trusted_local_gateway_netlocs() == ('127.0.0.1:3425', '127.0.0.1:3430', '127.0.0.1:8080')
+        assert (cp.is_trusted_local_gateway_url('http://127.0.0.1:3425')
+                and cp.is_trusted_local_gateway_url('http://127.0.0.1:3430')
+                and cp.is_trusted_local_gateway_url('http://127.0.0.1:8080/v1'))
         assert not cp.is_trusted_local_gateway_url('http://127.0.0.1:39090/v1')
 
         registered = cp.set_trusted_local_gateway_urls([

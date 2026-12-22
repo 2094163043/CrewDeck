@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light" data-theme-preset="default">
+<html lang="zh-CN" data-theme="light" data-theme-preset="default" data-shell-key="tailai-shell-03ba74e67a">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -111,11 +111,11 @@
   </script>
   <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/static/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="stylesheet" href="/static/app.css?v=f8e287031e" />
+  <link rel="stylesheet" href="/static/app.css?v=8191a70c33" />
   <link rel="stylesheet" href="/static/styles.css?v=20261219-auth" />
   <link rel="preload" href="/static/vendor/markdown-it.min.js?v=20261206-perf" as="script" />
   <link rel="preload" href="/static/vendor/purify.min.js?v=20261206-perf" as="script" />
-  <script defer src="/static/app.js?v=dcfc932879"></script>
+  <script defer src="/static/app.js?v=47babbae9e"></script>
 </head>
 <body>
   <div id="loadBar" aria-hidden="true"></div>
@@ -304,6 +304,23 @@
               <button type="button" id="clientUpdateDetailsBtn" class="context-nudge-btn">查看详情</button>
               <button type="button" id="clientUpdateInstallBtn" class="context-nudge-btn is-primary">立即更新</button>
               <button type="button" id="clientUpdateDismissBtn" class="context-nudge-close" aria-label="忽略此客户端版本" title="忽略此版本">×</button>
+            </div>
+          </div>
+
+          <!-- 开源/自建部署 Hub 服务端新版本提醒；由 82_native_client_bridge 控制显隐。 -->
+          <div id="hubUpdateBanner" class="context-nudge hub-update-banner" hidden role="status" aria-live="polite">
+            <div class="context-nudge-left hub-update-copy">
+              <span class="live-dot is-warn" aria-hidden="true"></span>
+              <div class="hub-update-text">
+                <strong id="hubUpdateText"></strong>
+                <small id="hubUpdateNotes" class="hub-update-notes" hidden></small>
+              </div>
+            </div>
+            <div class="context-nudge-actions hub-update-actions">
+              <button type="button" id="hubUpdateDetailsBtn" class="context-nudge-btn">升级指引</button>
+              <a id="hubUpdateReleaseLink" class="context-nudge-btn is-primary" target="_blank" rel="noopener noreferrer" hidden>发布页</a>
+              <button type="button" id="hubUpdateLaterBtn" class="context-nudge-btn">稍后</button>
+              <button type="button" id="hubUpdateDismissBtn" class="context-nudge-close" aria-label="忽略此 Hub 版本" title="忽略此版本">×</button>
             </div>
           </div>
 
